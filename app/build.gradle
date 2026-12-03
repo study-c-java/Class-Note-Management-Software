@@ -1,0 +1,48 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.keji.notes'
+    compileSdk 37
+    defaultConfig {
+        applicationId 'com.keji.notes'
+        minSdk 26
+        targetSdk 35
+        versionCode 2
+        versionName '0.2.0'
+        testInstrumentationRunner 'com.keji.notes.SmokeInstrumentation'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildTypes {
+        compact {
+            initWith debug
+            debuggable false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    splits {
+        abi {
+            enable true
+            reset()
+            include 'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'
+            universalApk false
+        }
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            excludes += ['**/libsherpa-onnx-cxx-api.so']
+        }
+    }
+}
+
+dependencies {
+    implementation files(rootProject.file('dist/sherpa/sherpa-onnx-2.0.3.aar'))
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.alphacephei:vosk-android:0.3.75'
+    implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
+}
