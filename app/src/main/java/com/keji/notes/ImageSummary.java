@@ -5,6 +5,37 @@ import org.json.JSONObject;
 final class ImageSummary {
     private ImageSummary() {}
 
+    static String displayContent(DataStore store, JSONObject document) {
+        String body = DocumentText.withoutStatusText(document.optString("content"));
+        if (!document.optString("image_text_source_id").isEmpty() || extractionSource(store, document) != null) {
+            return DocumentText.imageSourceText(body);
+        }
+        if (!body.startsWith(MainActivity.MATERIAL_SOURCE_PREFIX)) return body;
+        String separator = "\n\n" + TokenDanceClient.IMAGE_SOURCE_HEADING + "\n";
+        int start = body.indexOf("\n\n");
+        int end = start < 0 ? -1 : body.indexOf(separator, start + 2);
+        if (end < 0) return body;
+        String summary = DocumentText.imageSummaryBody(TokenDanceClient.finalChatAnswer(body.substring(start + 2, end)));
+        String source = ImageText.correctOcrPhrases(DocumentText.imageSourceText(body.substring(end + separator.length())));
+        return body.substring(0, start + 2) + summary + separator + source;
+    }
+
+    static JSONObject extractionSource(DataStore store, JSONObject document) {
+        if (document == null) return null;
+        String sourceId = document.optString("image_text_source_id");
+        if (!sourceId.isEmpty()) {
+            JSONObject source = store.material(sourceId);
+            return source != null && "图片".equals(source.optString("type")) ? source : null;
+        }
+        String id = document.optString("id");
+        if (id.isEmpty()) return null;
+        for (int i = 0; i < store.materials.length(); i++) {
+            JSONObject material = store.materials.optJSONObject(i);
+            if ("图片".equals(material.optString("type")) && id.equals(material.optString("image_text_doc"))) return material;
+        }
+        return null;
+    }
+
     static JSONObject source(DataStore store, JSONObject document) {
         if (document == null) return null;
         String id = document.optString("source_image_id");

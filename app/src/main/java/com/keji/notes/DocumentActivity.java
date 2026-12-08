@@ -27,14 +27,18 @@ public class DocumentActivity extends Activity {
     private int sourceSelectionEnd = -1;
     private int sourceScroll;
     private ScrollView editorScroll;
+    private ImageComparisonView imageComparison;
     private Dialog importProgress;
+    private AlertDialog summaryDialog;
+    private static final java.util.Set<String> supplementInProgress = new java.util.HashSet<>();
+    private boolean resumed;
     EditText titleInput,bodyInput;
     @Override public void onCreate(Bundle saved){
         super.onCreate(saved);getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         store=new DataStore(this);Ui.scale=store.prefs.getFloat("font",1f);Ui.accent=store.prefs.getInt("accent",Ui.DEFAULT_ACCENT);
         id=getIntent().getStringExtra("id");course=getIntent().getStringExtra("course");if(course==null)course="";
         if(saved!=null){id=saved.getString("id");course=saved.getString("course","");title=saved.getString("title","");content=saved.getString("content","");editing=saved.getBoolean("editing");exportText=saved.getString("exportText","");exportFormat=saved.getString("format","txt");}
-        else if(id!=null){JSONObject doc=store.material(id);if(doc==null){finish();return;}title=doc.optString("title");content=DocumentText.withoutStatusText(doc.optString("content"));course=doc.optString("course");}
+        else if(id!=null){JSONObject doc=store.material(id);if(doc==null){finish();return;}title=doc.optString("title");content=ImageSummary.displayContent(store,doc);course=doc.optString("course");}
         else editing=true;
         if (saved != null) {
             editingSource = saved.getBoolean("editingSource", true);
@@ -85,14 +89,17 @@ public class DocumentActivity extends Activity {
         Ui.gap(page, 6);
         page.addView(Ui.text(this, title, 23, Ui.INK, true));
         Ui.gap(page, 14);
-        JSONObject recording = store.recordingForTranscript(id);
+        JSONObject recording = store.recordingForDocument(id);
         if (recording != null) {
-            TextView openRecording = Ui.textAction(this, "查看原录音 ›", () -> {
-                setResult(RESULT_OK, new Intent().putExtra("open_recording_id", recording.optString("id")));
-                finish();
-            });
-            openRecording.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            page.addView(openRecording);
+            page.addView(Ui.button(this, "查看原录音", false, () -> returnToRecording(recording, false)));
+            Ui.gap(page, 8);
+            page.addView(Ui.button(this, "离线语音处理", false, () -> returnToRecording(recording, true)));
+            Ui.gap(page, 12);
+        }
+        JSONObject document = store.material(id);
+        if (store.recordingForTranscript(id) != null || (document != null && document.has("transcript_generated"))) {
+            page.addView(Ui.button(this, "AI 补充校对", true, () -> offerTranscriptSupplement(recording)));
+            Ui.gap(page, 12);
         }
         String summary = imageSummaryText(content);
         boolean linkedImage = ImageSummary.source(store, store.material(id)) != null;
@@ -126,7 +133,41 @@ public class DocumentActivity extends Activity {
         Ui.gap(page, 8);
         page.addView(Ui.button(this,"导出文档  ↓",false,()->new AlertDialog.Builder(this).setTitle("导出文档").setItems(new String[]{"TXT · 可编辑纯文本","PDF · 分页阅读文档"},(d,n)->export(n==0?"txt":"pdf")).show()));
         Ui.gap(page,14);page.addView(Ui.button(this,"删除文档",false,this::confirmDelete));
-        root.addView(Ui.scroll(this,page),new LinearLayout.LayoutParams(-1,0,1));
+        addDocumentContent(root, Ui.scroll(this, page));
+    }
+
+    private void addDocumentContent(LinearLayout root, ScrollView text) {
+        JSONObject source = ImageSummary.extractionSource(store, store.material(id));
+        String path = source == null ? "" : source.optString("path");
+        File file = new File(path);
+        if (!file.isFile()) {
+            root.addView(text, new LinearLayout.LayoutParams(-1, 0, 1));
+            return;
+        }
+
+        if (imageComparison == null || !file.equals(imageComparison.file)) {
+            imageComparison = new ImageComparisonView(this, file);
+        }
+        if (imageComparison.getParent() instanceof ViewGroup previous) previous.removeView(imageComparison);
+
+        boolean landscape = getResources().getConfiguration().orientation
+            == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+        LinearLayout comparison = landscape ? Ui.row(this) : Ui.col(this);
+        int gap = Ui.dp(this, 8);
+        LinearLayout.LayoutParams imageSize = landscape ? new LinearLayout.LayoutParams(0, -1, 1)
+            : new LinearLayout.LayoutParams(-1, 0, 1);
+        if (landscape) imageSize.setMarginEnd(gap);
+        else imageSize.bottomMargin = gap;
+        comparison.addView(imageComparison, imageSize);
+        comparison.addView(text, landscape ? new LinearLayout.LayoutParams(0, -1, 1)
+            : new LinearLayout.LayoutParams(-1, 0, 2));
+        root.addView(comparison, new LinearLayout.LayoutParams(-1, 0, 1));
+    }
+
+    private void returnToRecording(JSONObject recording, boolean tools) {
+        setResult(RESULT_OK, new Intent().putExtra("open_recording_id", recording.optString("id"))
+            .putExtra("open_recording_tools", tools));
+        finish();
     }
 
     static String imageSummaryText(String body) {
@@ -214,7 +255,7 @@ public class DocumentActivity extends Activity {
             Ui.addCard(page, documentPaper());
         }
         editorScroll = Ui.scroll(this, page);
-        root.addView(editorScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        addDocumentContent(root, editorScroll);
         root.setFocusableInTouchMode(true);
         root.requestFocus();
         if (editingSource && sourceScroll > 0) {
@@ -256,7 +297,7 @@ public class DocumentActivity extends Activity {
         hideKeyboard();title=title.trim();editing=false;render();toast("文档已保存");
     }
     void append(){EditText text=Ui.input(this,"输入要追加的内容","");text.setMinLines(6);text.setGravity(Gravity.TOP);AlertDialog dialog=new AlertDialog.Builder(this).setTitle("追加内容").setView(text).setNegativeButton("取消",null).setPositiveButton("添加并保存",null).create();dialog.setOnShowListener(v->dialog.getButton(-1).setOnClickListener(w->{String value=text.getText().toString().trim();if(value.isEmpty()){text.setError("请输入内容");return;}content+="\n\n"+value;JSONObject doc=store.material(id);DataStore.put(doc,"content",content);DataStore.put(doc,"date",LocalDateTime.now().format(DateTimeFormatter.ofPattern("MM-dd HH:mm")));store.save();dialog.dismiss();render();}));dialog.show();}
-    void back(){if(editing){capture();JSONObject original=id==null?null:store.material(id);boolean dirty=original==null?!(title.isEmpty()&&content.isEmpty()):!title.equals(original.optString("title"))||!content.equals(DocumentText.withoutStatusText(original.optString("content")));if(dirty){new AlertDialog.Builder(this).setTitle("尚有未保存的修改").setMessage("保存文档后再返回，或放弃本次修改。").setNegativeButton("继续编辑",null).setNeutralButton("放弃修改",(d,w)->finish()).setPositiveButton("保存",(d,w)->save()).show();return;}}finish();}
+    void back(){if(editing){capture();JSONObject original=id==null?null:store.material(id);boolean dirty=original==null?!(title.isEmpty()&&content.isEmpty()):!title.equals(original.optString("title"))||!content.equals(ImageSummary.displayContent(store,original));if(dirty){new AlertDialog.Builder(this).setTitle("尚有未保存的修改").setMessage("保存文档后再返回，或放弃本次修改。").setNegativeButton("继续编辑",null).setNeutralButton("放弃修改",(d,w)->finish()).setPositiveButton("保存",(d,w)->save()).show();return;}}finish();}
     void aiSummarize(){
         if(content.trim().isEmpty()){toast("文档内容为空");return;}
         if(!TokenDanceClient.isConnected(this)){
@@ -268,32 +309,21 @@ public class DocumentActivity extends Activity {
                 .show();
             return;
         }
-        android.app.Dialog pd = AiDialogs.loading(this, "正在生成总结", TokenDanceClient.getModel(this), false);
+        WorkCancellation cancellation = new WorkCancellation();
+        android.app.Dialog pd = AiDialogs.loading(this, "正在生成总结", TokenDanceClient.getModel(this), cancellation, () -> {});
 
-        TokenDanceClient.summarizeDocument(getApplicationContext(), content, new TokenDanceClient.ChatCallback() {
+        String documentId = id;
+        android.content.SharedPreferences results = getSharedPreferences("document_tasks", MODE_PRIVATE);
+        String generation = store.prefs.getString(LocalBackup.GENERATION, "");
+        TokenDanceClient.summarizeDocument(getApplicationContext(), content, cancellation, new TokenDanceClient.ChatCallback() {
             @Override public void onResponse(String result) {
+                DataStore latest = new DataStore(getApplicationContext());
+                if (latest.material(documentId) == null
+                        || !generation.equals(latest.prefs.getString(LocalBackup.GENERATION, ""))) return;
+                results.edit().putString("summary:" + documentId, result).apply();
                 if (isFinishing() || isDestroyed()) return;
                 pd.dismiss();
-                LinearLayout box=Ui.col(DocumentActivity.this);
-                Ui.pad(box,18);
-                AiRichText.addContent(DocumentActivity.this,box,result);
-                new AiDialogs(DocumentActivity.this)
-                    .setTitle("AI 总结")
-                    .setView(Ui.scroll(DocumentActivity.this,box))
-                    .setPositiveButton("追加到文档",(d,w)->{
-                        content+="\n\n---\n【AI 总结】\n"+result;
-                        JSONObject doc=store.material(id);
-                        if(doc!=null){
-                            DataStore.put(doc,"content",content);
-                            DataStore.put(doc,"date",LocalDateTime.now().format(DateTimeFormatter.ofPattern("MM-dd HH:mm")));
-                            store.save();
-                        }
-                        render();
-                        toast("已追加到文档");
-                    })
-                    .setNeutralButton("复制",(d,w)->copyText("AI 总结", result))
-                    .setNegativeButton("关闭",null)
-                    .show();
+                showTaskResults();
             }
             @Override public void onError(String message) {
                 if (isFinishing() || isDestroyed()) return;
@@ -301,6 +331,199 @@ public class DocumentActivity extends Activity {
                 new AiDialogs(DocumentActivity.this).setTitle("总结失败").setMessage(message).setPositiveButton("好的",null).show();
             }
         });
+    }
+
+    private void offerTranscriptSupplement(JSONObject recording) {
+        if (!TokenDanceClient.isConnected(this)) {
+            new AiDialogs(this).setTitle("请先连接 AI")
+                .setMessage("连接 TokenDance 后即可用 AI 校对录音转写。")
+                .setPositiveButton("去设置", (dialog, which) -> {
+                    setResult(RESULT_OK, new Intent().putExtra("open_ai_settings", true));
+                    finish();
+                }).setNegativeButton("取消", null).show();
+            return;
+        }
+        if (supplementInProgress.contains(id)) {
+            toast("AI 正在校对这份转写");
+            return;
+        }
+        java.io.File audio = recording == null ? null : new java.io.File(recording.optString("path"));
+        boolean canListen = audio != null && audio.isFile()
+            && TokenDanceClient.onlineSpeechReady(this);
+        LinearLayout options = Ui.col(this);
+        Ui.pad(options, 18);
+        options.addView(Ui.label(this, canListen
+            ? "听录音校对会把音频发送到所选转写服务，再用已配置的 AI 校对文字。仅校对文字会发送当前正文。"
+            : "AI 会根据当前正文和术语校对。打开语音设置中的联网转写后，可用原录音复核。"));
+        Ui.gap(options, 8);
+        EditText hints = Ui.input(this, "可选填写人名、专业术语或主题", "");
+        hints.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(300)});
+        options.addView(hints);
+        AiDialogs dialog = new AiDialogs(this, "录音转写");
+        dialog.setTitle("AI 补充校对").setView(options).setNegativeButton("取消", null);
+        if (canListen) {
+            dialog.setPositiveButton("听录音校对", (shown, which) -> runTranscriptSupplement(audio, hints.getText().toString().trim()));
+            dialog.setNeutralButton("仅校对文字", (shown, which) -> runTranscriptSupplement(null, hints.getText().toString().trim()));
+        } else {
+            dialog.setPositiveButton("校对文字", (shown, which) -> runTranscriptSupplement(null, hints.getText().toString().trim()));
+        }
+        dialog.show();
+    }
+
+    private String supplementKey(DataStore data, String documentId) {
+        return "supplement:" + data.prefs.getString(LocalBackup.GENERATION, "") + ":" + documentId;
+    }
+
+    private void runTranscriptSupplement(java.io.File audio, String hints) {
+        String documentId = id;
+        if (!supplementInProgress.add(documentId)) return;
+        Context context = getApplicationContext();
+        DataStore initial = new DataStore(context);
+        JSONObject source = initial.material(documentId);
+        if (source == null) {
+            supplementInProgress.remove(documentId);
+            return;
+        }
+        String original = source.optString("content");
+        if (audio == null && original.trim().isEmpty()) {
+            supplementInProgress.remove(documentId);
+            toast("没有可校对的文字");
+            return;
+        }
+        String key = supplementKey(initial, documentId);
+        android.content.SharedPreferences results = getSharedPreferences("document_tasks", MODE_PRIVATE);
+        WorkCancellation cancellation = new WorkCancellation();
+        Dialog progress = AiDialogs.loading(this, "AI 正在补充校对", audio == null ? "正在校对文字" : "正在读取原录音",
+            cancellation, () -> supplementInProgress.remove(documentId));
+        TokenDanceClient.ChatCallback completed = new TokenDanceClient.ChatCallback() {
+            @Override public void onResponse(String corrected) {
+                supplementInProgress.remove(documentId);
+                DataStore latest = new DataStore(context);
+                if (latest.material(documentId) != null && key.equals(supplementKey(latest, documentId))) {
+                    JSONObject draft = DataStore.object("original", original, "corrected", corrected);
+                    results.edit().putString(key, draft.toString()).apply();
+                }
+                if (isFinishing() || isDestroyed()) return;
+                progress.dismiss();
+                showTaskResults();
+            }
+
+            @Override public void onError(String message) {
+                supplementInProgress.remove(documentId);
+                if (isFinishing() || isDestroyed()) return;
+                progress.dismiss();
+                new AiDialogs(DocumentActivity.this).setTitle("校对未完成").setMessage(message)
+                    .setPositiveButton("关闭", null).show();
+            }
+        };
+        if (audio == null) {
+            TokenDanceClient.supplementTranscript(context, original, "", hints, cancellation, completed);
+            return;
+        }
+        TokenDanceClient.transcribeAudio(context, audio, TokenDanceClient.getSpeechModel(context), cancellation, stage -> {
+            if (!isFinishing() && !isDestroyed()) AiDialogs.updateDetail(progress, stage);
+        }, new TokenDanceClient.ChatCallback() {
+            @Override public void onResponse(String heard) {
+                if (!isFinishing() && !isDestroyed()) AiDialogs.updateDetail(progress, "正在结合上下文校对");
+                TokenDanceClient.supplementTranscript(context, original, heard, hints, cancellation, completed);
+            }
+            @Override public void onError(String message) { completed.onError(message); }
+        });
+    }
+
+    private boolean showTranscriptSupplement(android.content.SharedPreferences results) {
+        String key = supplementKey(store, id);
+        String pending = results.getString(key, "");
+        if (pending.isEmpty()) return false;
+        JSONObject draft;
+        try {
+            draft = new JSONObject(pending);
+        } catch (org.json.JSONException malformed) {
+            results.edit().remove(key).apply();
+            return false;
+        }
+        String corrected = draft.optString("corrected");
+        LinearLayout body = Ui.col(this);
+        Ui.pad(body, 18);
+        body.addView(Ui.label(this, "请回听确认补充与原意一致。"));
+        Ui.gap(body, 8);
+        TextView text = Ui.text(this, corrected, 16, Ui.INK, false);
+        text.setTextIsSelectable(true);
+        body.addView(text);
+        summaryDialog = new AiDialogs(this, "录音转写").setTitle("AI 校对预览").setView(Ui.scroll(this, body))
+            .setPositiveButton("保存校对稿", (dialog, which) -> {
+                store = new DataStore(this);
+                JSONObject doc = store.material(id);
+                if (doc == null || !key.equals(supplementKey(store, id))) return;
+                if (!draft.optString("original").equals(doc.optString("content"))) {
+                    toast("正文已有修改。可复制校对稿，或针对最新版重新校对。");
+                    return;
+                }
+                DataStore.put(doc, "transcript_before_ai", doc.optString("content"));
+                DataStore.put(doc, "content", corrected);
+                DataStore.put(doc, "date", LocalDateTime.now().format(DateTimeFormatter.ofPattern("MM-dd HH:mm")));
+                store.save();
+                results.edit().remove(key).apply();
+                content = corrected;
+                render();
+                toast("已保存校对稿");
+            }).setNeutralButton("复制", (dialog, which) -> copyText("AI 校对稿", corrected))
+            .setNegativeButton("暂不使用", (dialog, which) -> results.edit().remove(key).apply()).show();
+        return true;
+    }
+
+    private void showTaskResults() {
+        if (!resumed || editing || id == null || (summaryDialog != null && summaryDialog.isShowing())) return;
+        android.content.SharedPreferences results = getSharedPreferences("document_tasks", MODE_PRIVATE);
+        if (showTranscriptSupplement(results)) return;
+        String imported = results.getString("import:" + id, "");
+        if (!imported.isEmpty()) {
+            results.edit().remove("import:" + id).apply();
+            String combined = content.trim().isEmpty() ? imported : content + "\n\n" + imported;
+            if (combined.length() > DocumentImport.MAX_TEXT) {
+                toast("合并后的正文过长，请先精简当前文档");
+                return;
+            }
+            content = combined;
+            beginEditing();
+            toast("正文已追加，请检查后保存");
+            return;
+        }
+        String key = "summary:" + id;
+        String result = results.getString(key, "");
+        if (result.isEmpty()) return;
+        LinearLayout box = Ui.col(this);
+        Ui.pad(box, 18);
+        AiRichText.addContent(this, box, result);
+        summaryDialog = new AiDialogs(this).setTitle("AI 总结").setView(Ui.scroll(this, box))
+            .setPositiveButton("追加到文档", (dialog, which) -> {
+                store = new DataStore(this);
+                JSONObject doc = store.material(id);
+                if (doc == null) return;
+                content = ImageSummary.displayContent(store, doc) + "\n\n---\n【AI 总结】\n" + result;
+                DataStore.put(doc, "content", content);
+                DataStore.put(doc, "date", LocalDateTime.now().format(DateTimeFormatter.ofPattern("MM-dd HH:mm")));
+                store.save();
+                results.edit().remove(key).apply();
+                render();
+                toast("已追加到文档");
+            })
+            .setNeutralButton("复制", (dialog, which) -> {
+                copyText("AI 总结", result);
+                results.edit().remove(key).apply();
+            })
+            .setNegativeButton("关闭", (dialog, which) -> results.edit().remove(key).apply()).show();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        showTaskResults();
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        super.onPause();
     }
     @Override public void onBackPressed(){back();}
 
@@ -318,21 +541,21 @@ public class DocumentActivity extends Activity {
     private void importDocument(android.net.Uri uri) {
         importProgress = AiDialogs.loading(this, "正在读取文档", "导入后可编辑并保存正文", false);
         Context context = getApplicationContext();
-        new Thread(() -> {
+        String documentId = id;
+        String generation = store.prefs.getString(LocalBackup.GENERATION, "");
+        BackgroundWork.run(context, "导入文档", () -> {
             try {
                 String imported = DocumentImport.read(context, uri);
                 runOnUiThread(() -> {
+                    DataStore latest = new DataStore(context);
+                    if (latest.material(documentId) == null
+                            || !generation.equals(latest.prefs.getString(LocalBackup.GENERATION, ""))) return;
+                    context.getSharedPreferences("document_tasks", MODE_PRIVATE).edit()
+                        .putString("import:" + documentId, imported).apply();
                     if (isFinishing() || isDestroyed()) return;
                     importProgress.dismiss();
                     importProgress = null;
-                    String combined = content.trim().isEmpty() ? imported : content + "\n\n" + imported;
-                    if (combined.length() > DocumentImport.MAX_TEXT) {
-                        toast("合并后的正文过长，请先精简当前文档");
-                        return;
-                    }
-                    content = combined;
-                    beginEditing();
-                    toast("正文已追加，请检查后保存");
+                    showTaskResults();
                 });
             } catch (IOException | SecurityException failure) {
                 runOnUiThread(() -> {
@@ -343,11 +566,12 @@ public class DocumentActivity extends Activity {
                         ? "无法读取所选文件，请重新选择" : failure.getMessage());
                 });
             }
-        }, "document-import").start();
+        });
     }
 
     @Override protected void onDestroy() {
         if (importProgress != null) importProgress.dismiss();
+        if (summaryDialog != null) summaryDialog.dismiss();
         super.onDestroy();
     }
 
@@ -360,7 +584,23 @@ public class DocumentActivity extends Activity {
             return;
         }
         if (request != EXPORT_DOCUMENT) return;
-        try(OutputStream out=getContentResolver().openOutputStream(data.getData())){if(out==null)throw new IOException();if(exportFormat.equals("pdf"))writePdf(out,exportText);else out.write(exportText.getBytes(StandardCharsets.UTF_8));toast("文档已导出");}catch(Exception e){toast("导出失败，请重试");}}
+        android.net.Uri destination = data.getData();
+        String text = exportText;
+        boolean pdf = exportFormat.equals("pdf");
+        Context context = getApplicationContext();
+        BackgroundWork.run(context, "导出文档", () -> {
+            String message = "文档已导出";
+            try (OutputStream out = context.getContentResolver().openOutputStream(destination, "wt")) {
+                if (out == null) throw new IOException();
+                if (pdf) writePdf(out, text);
+                else out.write(text.getBytes(StandardCharsets.UTF_8));
+            } catch (Exception failure) {
+                message = "导出失败，请重试";
+            }
+            String status = message;
+            runOnUiThread(() -> Toast.makeText(context, status, Toast.LENGTH_LONG).show());
+        });
+    }
     static void writePdf(OutputStream out,String text)throws IOException{
         TextPaint paint=new TextPaint(Paint.ANTI_ALIAS_FLAG);paint.setTextSize(13);paint.setColor(Ui.INK);StaticLayout layout=StaticLayout.Builder.obtain(text,0,text.length(),paint,499).setIncludePad(false).setLineSpacing(5,1).build();
         PdfDocument pdf=new PdfDocument();try{

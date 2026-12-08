@@ -25,6 +25,7 @@ public class MainActivity extends Activity {
     private static final int OPEN_BACKUP = 72;
     private static final int PICK_ENGLISH_SPEECH_MODEL = 73;
     private static final int PICK_SHERPA_MODELS = 74;
+    private static final int PICK_FUN_ASR_ZIP = 75;
     private static final int RECORD_MICROPHONE = 20;
     private static final int RECORD_NOTIFICATIONS = 21;
     private static BackupOperation backupOperation;
@@ -53,7 +54,7 @@ public class MainActivity extends Activity {
         @Override public void run() {
             if (!RecordingService.isRecording()) return;
             if (recordingStatus != null) {
-                recordingStatus.setText("正在录音 · " + RecordingService.elapsedSeconds() + " 秒");
+                recordingStatus.setText(recordingStatusText());
             }
             handler.postDelayed(this, 1000);
         }
@@ -164,7 +165,7 @@ public class MainActivity extends Activity {
         capture.addView(actions);
         recordingStatus = null;
         if (recording) {
-            recordingStatus = Ui.label(this, "正在录音 · " + RecordingService.elapsedSeconds() + " 秒");
+            recordingStatus = Ui.label(this, recordingStatusText());
             Ui.gap(capture, 8);
             capture.addView(recordingStatus);
         }
@@ -493,6 +494,19 @@ public class MainActivity extends Activity {
         String date = material.optString("date");
         String duration = material.optString("durationSeconds");
         info.addView(Ui.label(this, audio && !duration.isEmpty() ? date + " · " + duration + " 秒" : date));
+        if (audio && material.has("captureRms")) {
+            Ui.gap(info, 8);
+            double rms = material.optDouble("captureRms", 0);
+            double db = 20 * Math.log10(Math.max(1, rms) / 32768.0);
+            info.addView(Ui.label(this, String.format(Locale.ROOT,
+                "%s · 平均音量 %.0f dBFS\n峰值 %d · 削波 %.1f%% · 有声估计 %.0f%%",
+                RecordingMode.labels(RecordingMode.parse(material.optString("recordingMode"))), db,
+                material.optInt("capturePeak"), material.optDouble("captureClipping", 0) * 100,
+                material.optDouble("captureActivity", 0) * 100)));
+            if (material.optBoolean("captureTimingGap") || material.optBoolean("captureInterrupted")) {
+                info.addView(Ui.label(this, "采集可能有间断，可回听原录音确认"));
+            }
+        }
         if (!material.optString("content").isEmpty()) {
             Ui.gap(info, 8);
             info.addView(Ui.label(this, material.optString("content")));
@@ -502,6 +516,13 @@ public class MainActivity extends Activity {
         LinearLayout preview = Ui.card(this);
         if (audio) {
             playback.attach(preview, path);
+            String original = material.optString("enhanced_from");
+            JSONObject comparison = original.isEmpty() ? latestEnhancement(openMediaId) : store.material(original);
+            if (comparison != null) {
+                Ui.gap(preview, 8);
+                preview.addView(Ui.button(this, original.isEmpty() ? "切换到增强录音" : "切换到原录音",
+                    false, () -> renderMedia(comparison)));
+            }
         } else {
             stopPlayer();
             showPhotoPreview(preview, path);
@@ -512,6 +533,8 @@ public class MainActivity extends Activity {
         if (audio) {
             actions.addView(Ui.button(this, "离线语音处理", false, () -> showSherpaActions(material)));
             Ui.gap(actions, 10);
+            actions.addView(Ui.button(this, "识别方案对照", false, () -> chooseRecordingTrial(material)));
+            Ui.gap(actions, 10);
             String action = material.optString("transcript").isEmpty() ? "转为文字" : "查看转写";
             actions.addView(Ui.button(this, action, false, () -> offerMediaNote(material, true)));
             Ui.gap(actions, 10);
@@ -519,12 +542,23 @@ public class MainActivity extends Activity {
                 actions.addView(Ui.button(this, "重新转写", false, () -> offerMediaNote(material, true, true)));
                 Ui.gap(actions, 10);
             }
+            actions.addView(Ui.button(this, "联网转写", false, () -> offerCloudTranscript(material, true)));
+            Ui.gap(actions, 10);
+        } else {
+            String action = store.material(material.optString("image_text_doc")) == null ? "提取文字" : "查看提取文字";
+            actions.addView(Ui.button(this, action, true, () -> extractImageText(material.optString("id"), null)));
+            Ui.gap(actions, 10);
+            actions.addView(Ui.button(this, "框选提取文字", false, () -> chooseImageTextArea(material.optString("id"))));
+            Ui.gap(actions, 10);
+            actions.addView(Ui.button(this, "Tesseract 提取文字", false,
+                () -> extractImageText(material.optString("id"), null, true)));
+            Ui.gap(actions, 10);
         }
         JSONObject imageSummary = audio ? null : ImageSummary.latest(store, material);
         if (imageSummary == null) {
-            actions.addView(Ui.button(this, "AI 生成总结", true, () -> offerMediaNote(material)));
+            actions.addView(Ui.button(this, "AI 生成总结", audio, () -> offerMediaNote(material)));
         } else {
-            actions.addView(Ui.button(this, "查看图片总结", true, () -> openMaterial(imageSummary)));
+            actions.addView(Ui.button(this, "查看图片总结", false, () -> openMaterial(imageSummary)));
             Ui.gap(actions, 10);
             actions.addView(Ui.button(this, "重新总结图片", false, () -> offerImageSummary(material, imageSummary)));
         }
@@ -719,6 +753,32 @@ public class MainActivity extends Activity {
             RecordingService.stop(this);
             return;
         }
+        RecordingMode[] modes = RecordingMode.values();
+        EnumSet<RecordingMode> selected = RecordingMode.parse(store.prefs.getString("recordingMode", ""));
+        showRecordingChoices("录音", "选择录音模式", "开始录音", modes,
+            mode -> mode.label, selected, () -> {
+                store.prefs.edit().putString("recordingMode", RecordingMode.encode(selected)).apply();
+                requestRecording();
+            });
+    }
+
+    private <T extends Enum<T>> void showRecordingChoices(String label, String title, String confirm,
+            T[] options, java.util.function.Function<T, String> name, EnumSet<T> selected, Runnable next) {
+        String[] labels = Arrays.stream(options).map(name).toArray(String[]::new);
+        boolean[] checked = new boolean[options.length];
+        for (int index = 0; index < options.length; index++) checked[index] = selected.contains(options[index]);
+        AlertDialog dialog = new AiDialogs(this, label).setTitle(title)
+            .setMultiChoiceItems(labels, checked, (shown, index, enabled) -> {
+                if (enabled) selected.add(options[index]);
+                else selected.remove(options[index]);
+                ((AlertDialog) shown).getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(!selected.isEmpty());
+            })
+            .setPositiveButton(confirm, (shown, which) -> next.run())
+            .setNegativeButton("取消", null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(!selected.isEmpty());
+    }
+
+    private void requestRecording() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, RECORD_MICROPHONE);
             return;
@@ -736,10 +796,15 @@ public class MainActivity extends Activity {
     private void startBackgroundRecording() {
         if (isFinishing() || isDestroyed()) return;
         try {
-            RecordingService.start(this);
+            RecordingService.start(this, RecordingMode.parse(store.prefs.getString("recordingMode", "")));
         } catch (RuntimeException unavailable) {
             toast("无法启动录音，请在应用内重试");
         }
+    }
+
+    private static String recordingStatusText() {
+        return "正在录音 · " + RecordingService.modeLabel() + " · " + RecordingService.elapsedSeconds()
+            + " 秒\n" + RecordingService.inputHint();
     }
 
     private void updateRecording(boolean chooseCourse, String message) {
@@ -756,7 +821,7 @@ public class MainActivity extends Activity {
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == RECORD_MICROPHONE && results.length > 0) {
-            if (results[0] == PackageManager.PERMISSION_GRANTED) toggleRecording();
+            if (results[0] == PackageManager.PERMISSION_GRANTED) requestRecording();
             else toast("录音需要麦克风权限，可以在系统设置中开启");
         } else if (request == RECORD_NOTIFICATIONS && results.length > 0) {
             startBackgroundRecording();
@@ -774,7 +839,10 @@ public class MainActivity extends Activity {
             if (sourceId != null) {
                 store = new DataStore(this);
                 JSONObject source = store.material(sourceId);
-                if (source != null) openMaterial(source);
+                if (source != null) {
+                    openMaterial(source);
+                    if (data.getBooleanExtra("open_recording_tools", false)) showSherpaActions(source);
+                }
                 else toast("原录音已删除");
             }
             String summaryId = data.getStringExtra("redo_image_summary_id");
@@ -794,6 +862,14 @@ public class MainActivity extends Activity {
         }
         if (result == RESULT_OK && data != null && data.getData() != null) {
             if (request == PICK_SHERPA_MODELS) installSherpaModels(data.getData());
+            if (request == PICK_FUN_ASR_ZIP) {
+                try {
+                    FunAsrDownload.importZip(getApplicationContext(), data.getData(), this::finishFunAsrWork);
+                    toast("开始导入模型");
+                } catch (IOException error) {
+                    toast(error.getMessage());
+                }
+            }
             if (request == CREATE_BACKUP) runBackup(data.getData(), false);
             if (request == OPEN_BACKUP) {
                 Uri file = data.getData();
@@ -803,7 +879,24 @@ public class MainActivity extends Activity {
                     .setPositiveButton("确认替换并恢复", (d, w) -> runBackup(file, true)).show();
             }
         }
-        if(request==30&&result==RESULT_OK&&data!=null){try(OutputStream out=getContentResolver().openOutputStream(data.getData())){if(out==null)throw new IOException();if(exportImage)writeImage(out,exportText);else out.write(exportText.getBytes(java.nio.charset.StandardCharsets.UTF_8));toast("已导出到所选位置");}catch(Exception e){toast("导出失败，请重试或减少导出内容");}}
+        if (request == 30 && result == RESULT_OK && data != null && data.getData() != null) {
+            Uri file = data.getData();
+            String text = exportText;
+            boolean image = exportImage;
+            Context context = getApplicationContext();
+            BackgroundWork.run(context, "导出笔记", () -> {
+                String message = "已导出到所选位置";
+                try (OutputStream out = context.getContentResolver().openOutputStream(file, "wt")) {
+                    if (out == null) throw new IOException();
+                    if (image) writeImage(out, text);
+                    else out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                } catch (Exception failure) {
+                    message = "导出失败，请重试或减少导出内容";
+                }
+                String status = message;
+                handler.post(() -> Toast.makeText(context, status, Toast.LENGTH_LONG).show());
+            });
+        }
     }
 
     void pickBackupFile(boolean restore) {
@@ -829,7 +922,7 @@ public class MainActivity extends Activity {
         Context context = getApplicationContext();
         SharedPreferences preferences = store.prefs;
         Handler main = new Handler(Looper.getMainLooper());
-        new Thread(() -> {
+        BackgroundWork.run(context, restore ? "恢复备份" : "创建备份", () -> {
             LocalBackup.Restore prepared = null;
             String errorMessage = null;
             File mediaRoot = new File(context.getFilesDir(), "media");
@@ -855,7 +948,7 @@ public class MainActivity extends Activity {
             LocalBackup.Restore result = prepared;
             String failure = errorMessage;
             main.post(() -> operation.finish(preferences, result, failure));
-        }, "keshi-backup").start();
+        });
     }
 
     private void showBackupProgress() {
@@ -964,8 +1057,10 @@ public class MainActivity extends Activity {
             return;
         }
         if (transcriptOnly) {
-            if (canUseCloudTranscript()) offerCloudTranscript(source, fresh);
-            else startTranscript(source, fresh);
+            new AiDialogs(this, "录音转写").setTitle("选择转写方式")
+                .setPositiveButton("本机转写", (d, w) -> startTranscript(source, fresh))
+                .setNeutralButton("联网转写", (d, w) -> offerCloudTranscript(source, fresh))
+                .setNegativeButton("取消", null).show();
             return;
         }
         String action = "生成总结";
@@ -995,23 +1090,116 @@ public class MainActivity extends Activity {
         dialog.show();
     }
 
+    private void chooseImageTextArea(String id) {
+        Context context = getApplicationContext();
+        JSONObject image = new DataStore(context).material(id);
+        if (image == null) return;
+        if (!mediaNotesInProgress.add(id)) {
+            toast("这份资料正在处理");
+            return;
+        }
+        Dialog progress = AiDialogs.loading(this, "正在读取图片", "准备正文选区", false);
+        BackgroundWork.run(context, "读取图片", () -> {
+            try {
+                Bitmap preview = MediaNoteInputs.imageBitmap(new File(image.optString("path")));
+                handler.post(() -> {
+                    mediaNotesInProgress.remove(id);
+                    if (isDestroyed() || isFinishing()) return;
+                    progress.dismiss();
+                    ImageCropView selection = new ImageCropView(this, preview);
+                    LinearLayout body = Ui.col(this);
+                    Ui.pad(body, 12);
+                    body.addView(Ui.label(this, "拖动四个角框住正文，斜拍的内容会自动拉正。"));
+                    int previewHeight = Math.min(Ui.dp(this, 440), getResources().getDisplayMetrics().heightPixels / 2);
+                    body.addView(selection, new LinearLayout.LayoutParams(-1, previewHeight));
+                    new AiDialogs(this, "图片").setTitle("框选正文").setView(body)
+                        .setNegativeButton("取消", null)
+                        .setNeutralButton("重置", null)
+                        .setPositiveButton("提取文字", (d, w) -> extractImageText(id, selection.selection()))
+                        .show().getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> selection.reset());
+                });
+            } catch (IOException error) {
+                handler.post(() -> {
+                    mediaNotesInProgress.remove(id);
+                    if (isDestroyed() || isFinishing()) return;
+                    progress.dismiss();
+                    toast(error.getMessage());
+                });
+            }
+        });
+    }
+
+    private void extractImageText(String id, float[] corners) {
+        extractImageText(id, corners, false);
+    }
+
+    private void extractImageText(String id, float[] corners, boolean tesseract) {
+        Context context = getApplicationContext();
+        store = new DataStore(context);
+        JSONObject image = store.material(id);
+        if (image == null) return;
+        JSONObject existing = store.material(image.optString("image_text_doc"));
+        if (!tesseract && corners == null && existing != null) {
+            openMaterial(existing);
+            return;
+        }
+        if (!mediaNotesInProgress.add(id)) {
+            toast("这份资料正在处理");
+            return;
+        }
+        File file = new File(image.optString("path"));
+        Dialog progress = AiDialogs.loading(this, "正在提取文字", tesseract ? "Tesseract 本机识别" : "本机识别图片", false);
+        BackgroundWork.run(context, "提取图片文字", () -> {
+            try {
+                String text = tesseract ? TesseractImage.readText(context, file) : OfflineImage.readText(file, corners);
+                handler.post(() -> {
+                    mediaNotesInProgress.remove(id);
+                    boolean active = !isDestroyed() && !isFinishing();
+                    if (active) progress.dismiss();
+                    DataStore latest = new DataStore(context);
+                    JSONObject source = latest.material(id);
+                    if (source == null) return;
+                    JSONObject document = latest.add(source.optString("course"), "文档",
+                        source.optString("title") + " · 提取文字", text, "");
+                    DataStore.put(document, "image_text_source_id", id);
+                    DataStore.put(source, "image_text_doc", document.optString("id"));
+                    latest.save();
+                    if (active) {
+                        store = latest;
+                        openMaterial(document);
+                    }
+                });
+            } catch (IOException error) {
+                handler.post(() -> {
+                    mediaNotesInProgress.remove(id);
+                    if (isDestroyed() || isFinishing()) return;
+                    progress.dismiss();
+                    new AiDialogs(this).setTitle("提取文字未完成").setMessage(error.getMessage())
+                        .setNegativeButton("关闭", null)
+                        .setPositiveButton(corners == null ? "重试" : "重新框选", (d, w) -> {
+                            if (corners == null) extractImageText(id, null, tesseract);
+                            else chooseImageTextArea(id);
+                        }).show();
+                });
+            }
+        });
+    }
+
     private void offerImageSummary(JSONObject image, JSONObject existing) {
-        if (TokenDanceClient.getApiKey(this).isEmpty()) {
+        boolean cloud = TokenDanceClient.DEFAULT_GATEWAY.equals(TokenDanceClient.getEndpoint(this));
+        if (TokenDanceClient.getApiKey(this).isEmpty() || !cloud) {
             new AiDialogs(this).setTitle("请先配置 AI 服务")
-                .setMessage("连接 TokenDance 后即可生成图片总结。")
+                .setMessage("连接 TokenDance 官方网关后即可生成图片总结。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("前往设置", (d, w) -> openSettingsSection(SettingsPage.Section.AI)).show();
             return;
         }
         boolean replace = existing != null;
-        boolean cloud = TokenDanceClient.DEFAULT_GATEWAY.equals(TokenDanceClient.getEndpoint(this));
         AiDialogs dialog = new AiDialogs(this, "课拾");
         dialog.setTitle(replace ? "重新总结图片" : "生成图片总结")
             .setMessage((replace ? "重新识别原图，成功后替换现有总结正文。\n" : "")
-                + (cloud ? "本机识别只发送提取的文字。AI 读原图会将图片发送给 TokenDance，适合表格和错字较多的照片。"
-                    : "本机识别后会将提取的文字发送给已配置的 AI 服务。"))
-            .setNegativeButton("取消", null)
-            .setPositiveButton("本机识别", (d, w) -> generateMediaNote(image, true, false, true, false, false, existing));
+                + "AI 读原图会将图片发送给 TokenDance。")
+            .setNegativeButton("取消", null);
         if (cloud) {
             dialog.setNeutralButton("AI 读原图", (d, w) -> generateMediaNote(image, true, false, true, false, true, existing));
         }
@@ -1019,10 +1207,6 @@ public class MainActivity extends Activity {
     }
 
     private void startTranscript(JSONObject source, boolean fresh) {
-        if (new SherpaModels(this).canTranscribe()) {
-            processSherpaAudio(source, SherpaAudio.Mode.TRANSCRIBE, "转写");
-            return;
-        }
         if (!SpeechModelDownload.canInstall(this)) {
             offerSpeechPacks();
             return;
@@ -1033,16 +1217,31 @@ public class MainActivity extends Activity {
     }
 
     private boolean canUseCloudTranscript() {
-        return TokenDanceClient.allowsOnlineTranscription(store.prefs) && TokenDanceClient.supportsCloudSpeech(this);
+        return TokenDanceClient.onlineSpeechReady(this);
     }
 
     private void offerCloudTranscript(JSONObject source, boolean fresh) {
         String model = TokenDanceClient.getSpeechModel(this);
-        new AiDialogs(this, "课拾").setTitle("AI 听录音转写")
-            .setMessage("将原录音发送给 TokenDance 的 " + model + " 进行识别，可能产生模型费用。")
-            .setPositiveButton("发送录音并转写", (d, w) -> generateCloudTranscript(source, model, fresh))
-            .setNeutralButton("使用本机", (d, w) -> startTranscript(source, fresh))
-            .setNegativeButton("取消", null).show();
+        boolean allowed = TokenDanceClient.allowsOnlineTranscription(store.prefs);
+        boolean ready = canUseCloudTranscript();
+        String target = Qwen3Asr.isModel(model) ? Qwen3Asr.endpoint(this) : "TokenDance";
+        AiDialogs dialog = new AiDialogs(this, "录音转写");
+        dialog.setTitle("联网转写").setNegativeButton("取消", null);
+        if (!allowed) {
+            dialog.setMessage("请在录音转写设置中开启「允许联网转写」。")
+                .setPositiveButton("去设置", (d, w) -> openSettingsSection(SettingsPage.Section.SPEECH)).show();
+            return;
+        }
+        dialog.setMessage(ready ? "将录音发送到 " + target + "，使用 " + model + " 转写。"
+            : "当前模型 " + model + " 需要连接语音服务。");
+        dialog.setNeutralButton("选择模型", (d, w) -> SettingsPage.chooseSpeechModel(this, () -> offerCloudTranscript(source, fresh)));
+        if (ready) dialog.setPositiveButton("发送录音并转写", (d, w) -> generateCloudTranscript(source, model, fresh));
+        else if (Qwen3Asr.isModel(model)) {
+            dialog.setPositiveButton("配置服务", (d, w) -> SettingsPage.configureQwen3Asr(this, () -> offerCloudTranscript(source, fresh)));
+        } else {
+            dialog.setPositiveButton("去设置", (d, w) -> openSettingsSection(SettingsPage.Section.AI));
+        }
+        dialog.show();
     }
 
     private void generateCloudTranscript(JSONObject material, String model, boolean fresh) {
@@ -1053,8 +1252,10 @@ public class MainActivity extends Activity {
         String id = material.optString("id");
         if (!mediaNotesInProgress.add(id)) { toast("这份资料正在处理"); return; }
         stopPlayer();
-        Dialog progress = AiDialogs.loading(this, "AI 听录音转写", "正在准备录音", false);
-        TokenDanceClient.transcribeAudio(getApplicationContext(), new File(material.optString("path")), model,
+        WorkCancellation cancellation = new WorkCancellation();
+        Dialog progress = AiDialogs.loading(this, "AI 听录音转写", "正在准备录音",
+            cancellation, () -> mediaNotesInProgress.remove(id));
+        TokenDanceClient.transcribeAudio(getApplicationContext(), new File(material.optString("path")), model, cancellation,
             stage -> {
                 if (!isDestroyed() && !isFinishing()) AiDialogs.updateDetail(progress, stage);
             }, new TokenDanceClient.ChatCallback() {
@@ -1088,6 +1289,13 @@ public class MainActivity extends Activity {
     }
 
     private void showCloudTranscriptFailure(JSONObject source, String model, boolean fresh, String message) {
+        if (Qwen3Asr.isModel(model)) {
+            new AiDialogs(this, "录音转写").setTitle("Qwen3-ASR 转写未完成").setMessage(message)
+                .setPositiveButton("转写设置", (d, w) -> openSettingsSection(SettingsPage.Section.SPEECH))
+                .setNeutralButton("使用本机", (d, w) -> startTranscript(source, fresh))
+                .setNegativeButton("关闭", null).show();
+            return;
+        }
         String alternative = TokenDanceSpeech.alternateModel(model);
         String alternateName = TokenDanceSpeech.modelName(alternative);
         LinearLayout details = Ui.col(this);
@@ -1116,14 +1324,109 @@ public class MainActivity extends Activity {
             .setPositiveButton("中文包", (d, w) -> manageSpeechPack(OfflineSpeech.Pack.CHINESE)).show();
     }
 
+    void manageFunAsrModel() {
+        boolean installed = FunAsrModel.installed(this);
+        boolean enabled = FunAsrModel.available(this);
+        String detail = "Fun-ASR-Nano INT8 适用于普通话、中文口音和多种方言，下载约 1.01 GB。";
+        String basicModel = SpeechModelDownload.canInstall(this, OfflineSpeech.Pack.CHINESE)
+            || SpeechModelDownload.canInstall(this, OfflineSpeech.Pack.ENGLISH) ? "基础语音包" : "基础语音包（需安装）";
+        AiDialogs dialog = new AiDialogs(this, "本机转写");
+        dialog.setTitle("选择离线转写模型").setNegativeButton("关闭", null);
+        if (!android.os.Process.is64Bit()) {
+            dialog.setMessage(detail + "\n当前安装包使用 32 位运行环境，可使用中文或英语语音包。").show();
+            return;
+        }
+        if (installed) {
+            dialog.setMessage(detail + "\n当前使用 " + (enabled ? "Fun-ASR-Nano" : basicModel) + "。")
+                .setPositiveButton(enabled ? "使用基础语音包" : "使用 Fun-ASR-Nano", (shown, which) -> {
+                    FunAsrModel.select(this, !enabled);
+                    if (page == 3) show(3);
+                    if (enabled && !SpeechModelDownload.canInstall(this)) offerSpeechPacks();
+                }).show();
+            return;
+        }
+        FunAsrDownload.Status state = FunAsrDownload.status(this);
+        String downloadDetail = state.detail().isEmpty() ? "" : "\n" + state.detail();
+        if (state.downloaded() && !FunAsrDownload.transferring()) {
+            dialog.setMessage(detail + "\n模型已下载，可以校验并启用。")
+                .setPositiveButton("校验并启用", (shown, which) -> verifyFunAsrModel()).show();
+        } else if (state.active()) {
+            boolean transferring = FunAsrDownload.transferring();
+            dialog.setMessage(detail + "\n后台下载 · " + state.percent() + "%" + downloadDetail)
+                .setNeutralButton(transferring ? "刷新进度" : "导入 ZIP", (shown, which) -> {
+                    if (transferring) manageFunAsrModel();
+                    else pickFunAsrZip();
+                })
+                .setPositiveButton(transferring ? "暂停下载" : "接续下载", (shown, which) -> {
+                    if (!transferring) {
+                        startFunAsrDownload();
+                        return;
+                    }
+                    FunAsrDownload.cancel(this);
+                }).show();
+        } else {
+            dialog.setMessage(detail + downloadDetail + (state.complete() > 0 ? "\n已下载的文件会继续保留。" : ""))
+                .setNeutralButton("导入 ZIP", (shown, which) -> pickFunAsrZip())
+                .setPositiveButton(state.percent() > 0 || !state.detail().isEmpty() ? "继续下载" : "下载",
+                    (shown, which) -> startFunAsrDownload()).show();
+        }
+    }
+
+    private void startFunAsrDownload() {
+        try {
+            FunAsrDownload.enqueue(getApplicationContext(), this::finishFunAsrWork);
+            toast("开始后台下载，断线后可以继续");
+        } catch (IOException | RuntimeException error) {
+            toast(error instanceof IOException ? error.getMessage() : "无法启动后台下载，请重试");
+        }
+    }
+
+    private void pickFunAsrZip() {
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("*/*");
+        startActivityForResult(picker, PICK_FUN_ASR_ZIP);
+    }
+
+    private void finishFunAsrWork(String message) {
+        handler.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            toast(message);
+            if (page == 3 && settingsSection == SettingsPage.Section.SPEECH) show(3);
+        });
+    }
+
+    private void verifyFunAsrModel() {
+        Dialog progress = AiDialogs.loading(this, "正在校验 Fun-ASR-Nano", "检查模型文件", false);
+        Context context = getApplicationContext();
+        BackgroundWork.run(context, "校验 Fun-ASR-Nano", () -> {
+            String message;
+            try {
+                FunAsrDownload.verify(context, stage -> handler.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) AiDialogs.updateDetail(progress, stage);
+                }));
+                FunAsrModel.select(context, true);
+                message = "已启用 Fun-ASR-Nano";
+            } catch (IOException | RuntimeException failure) {
+                message = failure instanceof IOException ? failure.getMessage() : "模型校验失败";
+            }
+            String status = message;
+            handler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                progress.dismiss();
+                toast(status);
+                if (page == 3) show(3);
+            });
+        });
+    }
+
     void manageSherpaModels() {
         SherpaModels models = new SherpaModels(this);
-        String detail = modelStatus("语音识别", models.canTranscribe())
-            + "\n" + modelStatus("人声检测", models.has(SherpaModels.VAD))
-            + "\n" + modelStatus("说话人区分", models.has(SherpaModels.VAD) && models.has(SherpaModels.SPEAKER))
-            + "\n" + modelStatus("语音增强和人声分离", models.has(SherpaModels.DENOISE));
+        String detail = "人声检测、GTCRN 降噪 · 内置"
+            + (FunAsrModel.available(this) ? "\nFun-ASR-Nano 多口音转写 · 已启用" : "")
+            + "\n" + modelStatus("SenseVoice 多语言识别", models.canTranscribe())
+            + "\n" + modelStatus("说话人区分", models.has(SherpaModels.SPEAKER));
         new AiDialogs(this, "离线语音处理").setTitle("离线模型")
-            .setMessage(detail)
+            .setMessage("从系统文件选择第三方 sherpa-onnx 模型 ZIP。\n\n" + detail)
             .setNegativeButton("关闭", null)
             .setPositiveButton("导入模型 ZIP", (dialog, which) -> {
                 Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
@@ -1139,7 +1442,7 @@ public class MainActivity extends Activity {
     private void installSherpaModels(Uri uri) {
         Dialog progress = AiDialogs.loading(this, "正在导入离线模型", "正在读取模型 ZIP", false);
         Context context = getApplicationContext();
-        new Thread(() -> {
+        BackgroundWork.run(context, "导入语音模型", () -> {
             String result;
             try {
                 int count = new SherpaModels(context).install(context, uri);
@@ -1154,108 +1457,223 @@ public class MainActivity extends Activity {
                 toast(message);
                 manageSherpaModels();
             });
-        }, "install-sherpa-models").start();
+        });
     }
 
     private void showSherpaActions(JSONObject material) {
         String[] actions = {"转写", "人声时间轴", "说话人时间轴", "增强语音", "分离人声与背景"};
-        new AiDialogs(this, "离线语音处理").setTitle("处理录音")
-            .setItems(actions, (dialog, index) -> processSherpaAudio(material, SherpaAudio.Mode.values()[index], actions[index]))
-            .setNegativeButton("关闭", null).show();
+        EnumSet<SherpaAudio.Mode> selected = EnumSet.noneOf(SherpaAudio.Mode.class);
+        showRecordingChoices("离线语音处理", "选择录音加工项目", "开始加工", SherpaAudio.Mode.values(),
+            mode -> actions[mode.ordinal()], selected, () -> processSherpaAudio(material, selected, actions));
     }
 
-    private void processSherpaAudio(JSONObject material, SherpaAudio.Mode mode, String action) {
-        Context context = getApplicationContext();
-        SherpaModels models = new SherpaModels(context);
-        boolean ready = switch (mode) {
-            case TRANSCRIBE -> models.canTranscribe();
-            case DETECT -> models.has(SherpaModels.VAD);
-            case SPEAKERS -> models.has(SherpaModels.VAD) && models.has(SherpaModels.SPEAKER);
-            case ENHANCE, SEPARATE -> models.has(SherpaModels.DENOISE);
-        };
-        if (!ready) {
-            manageSherpaModels();
+    private JSONObject latestEnhancement(String sourceId) {
+        for (int index = store.materials.length() - 1; index >= 0; index--) {
+            JSONObject item = store.materials.optJSONObject(index);
+            if (item != null && sourceId.equals(item.optString("enhanced_from"))) return item;
+        }
+        return null;
+    }
+
+    private void chooseRecordingTrial(JSONObject original) {
+        if (!SpeechModelDownload.canInstall(this, OfflineSpeech.Pack.CHINESE)) {
+            manageSpeechPack(OfflineSpeech.Pack.CHINESE);
             return;
         }
+        EnumSet<SherpaAudio.Trial> selected = EnumSet.noneOf(SherpaAudio.Trial.class);
+        showRecordingChoices("离线转写", "选择对照方案", "开始加工", SherpaAudio.Trial.values(),
+            trial -> trial.label, selected, () -> runRecordingTrials(original, selected));
+    }
+
+    private void runRecordingTrials(JSONObject original, EnumSet<SherpaAudio.Trial> trials) {
+        Context context = getApplicationContext();
+        String id = original.optString("id");
+        if (!mediaNotesInProgress.add(id)) { toast("这份资料正在处理"); return; }
+        stopPlayer();
+        WorkCancellation cancellation = new WorkCancellation();
+        Dialog progress = AiDialogs.loading(this, "正在对照转写", "准备录音",
+            cancellation, () -> mediaNotesInProgress.remove(id));
+        BackgroundWork.audio(context, "转写方案对照", cancellation, () -> {
+            Map<SherpaAudio.Trial, OfflineSpeech.Transcript> results = new LinkedHashMap<>();
+            Map<SherpaAudio.Trial, Long> durations = new EnumMap<>(SherpaAudio.Trial.class);
+            for (SherpaAudio.Trial trial : trials) {
+                if (cancellation.isCancelled()) break;
+                long start = SystemClock.elapsedRealtime();
+                cancellation.post(handler, () -> {
+                    if (!isFinishing() && !isDestroyed()) AiDialogs.updateDetail(progress, trial.label);
+                });
+                try {
+                    results.put(trial, OfflineSpeech.transcribe(context, new File(original.optString("path")),
+                        status -> {}, part -> {}, trial));
+                    durations.put(trial, SystemClock.elapsedRealtime() - start);
+                } catch (Exception | LinkageError error) {
+                    if (cancellation.isCancelled()) break;
+                    android.util.Log.w("Recording", "Speech comparison failed: " + trial.name(), error);
+                }
+            }
+            cancellation.post(handler, () -> {
+                mediaNotesInProgress.remove(id);
+                boolean visible = !isFinishing() && !isDestroyed();
+                if (visible) progress.dismiss();
+                DataStore latest = new DataStore(context);
+                JSONObject source = latest.material(id);
+                if (source == null) return;
+                JSONObject first = null;
+                for (Map.Entry<SherpaAudio.Trial, OfflineSpeech.Transcript> entry : results.entrySet()) {
+                    SherpaAudio.Trial trial = entry.getKey();
+                    OfflineSpeech.Transcript result = entry.getValue();
+                    String text = result.text.isEmpty() ? "[听不清]" : RecordingTranscript.paragraph(result.text);
+                    JSONObject doc = latest.add(source.optString("course"), "文档",
+                        source.optString("title") + " · " + trial.label, text, "");
+                    DataStore.put(doc, "transcript_tokens", result.timeline);
+                    DataStore.put(doc, "transcript_raw", result.text);
+                    DataStore.put(doc, "transcript_generated", text);
+                    DataStore.put(doc, "recording_source_id", id);
+                    DataStore.put(doc, "processingMs", Long.toString(durations.get(trial)));
+                    if (first == null) first = doc;
+                }
+                latest.save();
+                if (!visible) return;
+                store = latest;
+                int failed = trials.size() - results.size();
+                toast("已保存 " + results.size() + " 份对照文档" + (failed == 0 ? "" : "，" + failed + " 项失败"));
+                if (first != null) openMaterial(first);
+            });
+        });
+    }
+
+    private record AudioOutput(SherpaAudio.Mode mode, String action, String text, String timeline,
+                               File voice, File background) {}
+
+    private void processSherpaAudio(JSONObject material, EnumSet<SherpaAudio.Mode> modes, String[] actions) {
+        if (modes.equals(EnumSet.of(SherpaAudio.Mode.TRANSCRIBE))) {
+            startTranscript(material, true);
+            return;
+        }
+        Context context = getApplicationContext();
         File sourceFile = new File(material.optString("path"));
         if (!sourceFile.isFile()) { toast("找不到原录音"); return; }
         String id = material.optString("id");
         if (!mediaNotesInProgress.add(id)) { toast("这份资料正在处理"); return; }
         stopPlayer();
-        Dialog progress = AiDialogs.loading(this, action, "正在准备录音", false);
-        new Thread(() -> {
-            File voice = null;
-            File background = null;
-            String result = "";
-            String failure = null;
-            try {
-                SherpaAudio processor = new SherpaAudio(models);
-                java.util.function.IntConsumer report = part -> handler.post(() -> {
-                    if (!isDestroyed() && !isFinishing()) AiDialogs.updateDetail(progress, "正在处理第 " + part + " 段");
+        WorkCancellation cancellation = new WorkCancellation();
+        Dialog progress = AiDialogs.loading(this, "正在加工录音", "正在准备录音",
+            cancellation, () -> mediaNotesInProgress.remove(id));
+        BackgroundWork.audio(context, "加工录音", cancellation, () -> {
+            SherpaAudio processor = new SherpaAudio(new SherpaModels(context));
+            List<AudioOutput> results = new ArrayList<>();
+            List<String> failed = new ArrayList<>();
+            for (SherpaAudio.Mode mode : modes) {
+                if (cancellation.isCancelled()) break;
+                String action = actions[mode.ordinal()];
+                cancellation.post(handler, () -> {
+                    if (!isDestroyed() && !isFinishing()) AiDialogs.updateDetail(progress, action);
                 });
-                if (mode == SherpaAudio.Mode.ENHANCE || mode == SherpaAudio.Mode.SEPARATE) {
-                    File directory = new File(context.getFilesDir(), "media");
-                    directory.mkdirs();
-                    voice = File.createTempFile("speech_", ".wav", directory);
-                    if (mode == SherpaAudio.Mode.SEPARATE) background = File.createTempFile("background_", ".wav", directory);
-                    processor.audioTracks(sourceFile, voice, background, report);
-                } else {
-                    result = processor.analyze(sourceFile, mode, report);
+                try {
+                    results.add(processAudioItem(context, processor, material, sourceFile, mode, action));
+                } catch (Exception | LinkageError error) {
+                    if (cancellation.isCancelled()) break;
+                    android.util.Log.w("SherpaAudio", "Offline processing failed: " + mode, error);
+                    failed.add(action + (error instanceof IOException && error.getMessage() != null
+                        ? " · " + error.getMessage() : ""));
                 }
-            } catch (Exception | LinkageError error) {
-                if (voice != null) voice.delete();
-                if (background != null) background.delete();
-                android.util.Log.w("SherpaAudio", "Offline processing failed", error);
-                failure = error instanceof IOException ? error.getMessage() : "无法处理此录音，请检查模型包和录音格式";
-                if (failure == null) failure = "处理录音失败";
             }
-            File savedVoice = voice;
-            File savedBackground = background;
-            String text = result;
-            String error = failure;
-            handler.post(() -> finishSherpaAudio(material, mode, action, progress, savedVoice, savedBackground, text, error));
-        }, "sherpa-recording").start();
+            handler.post(() -> {
+                if (cancellation.isCancelled()) {
+                    for (AudioOutput output : results) {
+                        if (output.voice() != null) output.voice().delete();
+                        if (output.background() != null) output.background().delete();
+                    }
+                    return;
+                }
+                finishSherpaAudio(material, progress, results, failed);
+            });
+        });
     }
 
-    private void finishSherpaAudio(JSONObject original, SherpaAudio.Mode mode, String action, Dialog progress,
-                                   File voice, File background, String text, String error) {
+    private AudioOutput processAudioItem(Context context, SherpaAudio processor, JSONObject material,
+            File source, SherpaAudio.Mode mode, String action) throws Exception {
+        if (mode == SherpaAudio.Mode.TRANSCRIBE) {
+            OfflineSpeech.Transcript result = OfflineSpeech.transcribe(context, source, status -> {}, part -> {},
+                RecordingMode.parse(material.optString("recordingMode")), null);
+            if (result.needsReview) throw new IOException("语音不清楚，请回听原录音");
+            return new AudioOutput(mode, action, result.text, result.timeline, null, null);
+        }
+        if (mode != SherpaAudio.Mode.ENHANCE && mode != SherpaAudio.Mode.SEPARATE) {
+            String text = processor.analyze(source, mode, part -> {});
+            return new AudioOutput(mode, action, text, "", null, null);
+        }
+        File directory = new File(context.getFilesDir(), "media");
+        directory.mkdirs();
+        File voice = File.createTempFile("speech_", ".wav", directory);
+        File background = null;
+        try {
+            if (mode == SherpaAudio.Mode.SEPARATE) background = File.createTempFile("background_", ".wav", directory);
+            processor.audioTracks(source, voice, background, part -> {});
+            return new AudioOutput(mode, action, "", "", voice, background);
+        } catch (Exception | LinkageError error) {
+            voice.delete();
+            if (background != null) background.delete();
+            throw error;
+        }
+    }
+
+    private void finishSherpaAudio(JSONObject original, Dialog progress, List<AudioOutput> results, List<String> failed) {
         String id = original.optString("id");
         mediaNotesInProgress.remove(id);
         boolean visible = !isFinishing() && !isDestroyed();
         if (visible) progress.dismiss();
-        if (error != null) {
-            if (visible) new AiDialogs(this, "离线语音处理").setTitle("处理未完成").setMessage(error)
-                .setNegativeButton("关闭", null).show();
-            return;
-        }
         DataStore latest = new DataStore(getApplicationContext());
         JSONObject source = latest.material(id);
-        if (source == null || (mode == SherpaAudio.Mode.TRANSCRIBE && transcriptWasDeleted(original, source))) {
-            if (voice != null) voice.delete();
-            if (background != null) background.delete();
-            return;
+        JSONObject first = null;
+        for (AudioOutput output : results) {
+            File voice = output.voice();
+            File background = output.background();
+            if (source == null) {
+                if (voice != null) voice.delete();
+                if (background != null) background.delete();
+                continue;
+            }
+            String course = source.optString("course");
+            String title = source.optString("title");
+            JSONObject saved;
+            if (voice != null) {
+                saved = latest.add(course, "录音", title + (background == null ? " · 增强" : " · 人声"), "", voice.getAbsolutePath());
+                DataStore.put(saved, "enhanced_from", id);
+                if (background != null) latest.add(course, "录音", title + " · 背景声", "", background.getAbsolutePath());
+            } else if (output.mode() == SherpaAudio.Mode.TRANSCRIBE) {
+                if (transcriptWasDeleted(original, source)) continue;
+                saved = RecordingTranscript.save(latest, source, output.text(), RecordingTranscript.LOCAL);
+                if (RecordingTranscript.paragraph(output.text()).equals(saved.optString("transcript_generated"))) {
+                    DataStore.put(saved, "transcript_raw", output.text());
+                    DataStore.put(saved, "transcript_tokens", output.timeline());
+                }
+            } else {
+                saved = latest.add(course, "文档", title + " · " + output.action(), output.text(), "");
+            }
+            if (first == null) first = saved;
         }
-        String course = source.optString("course");
-        String title = source.optString("title");
-        JSONObject saved;
-        if (voice != null) {
-            saved = latest.add(course, "录音", title + (background == null ? " · 增强" : " · 人声"), "", voice.getAbsolutePath());
-            if (background != null) latest.add(course, "录音", title + " · 背景声", "", background.getAbsolutePath());
-        } else if (mode == SherpaAudio.Mode.TRANSCRIBE) {
-            saved = RecordingTranscript.save(latest, source, text, RecordingTranscript.LOCAL);
+        if (first != null) latest.save();
+        if (!visible || source == null) return;
+        store = latest;
+        JSONObject firstResult = first;
+        if (failed.isEmpty()) {
+            toast("已完成 " + results.size() + " 项加工");
+            if (firstResult != null) openMaterial(firstResult);
         } else {
-            saved = latest.add(course, "文档", title + " · " + action, text, "");
-        }
-        if (visible) {
-            store = latest;
-            if (background != null) toast("已保存人声和背景声两份录音");
-            openMaterial(saved);
+            new AiDialogs(this, "离线语音处理").setTitle("已完成 " + results.size() + " 项")
+                .setMessage("未完成的项目\n" + String.join("\n", failed))
+                .setPositiveButton(firstResult == null ? "关闭" : "查看结果", (dialog, which) -> {
+                    if (firstResult != null) openMaterial(firstResult);
+                }).show();
         }
     }
 
     void manageSpeechPack(OfflineSpeech.Pack pack) {
         if (OfflineSpeech.isModelReady(this, pack)) {
             toast(pack.label + "离线语音包已安装");
+        } else if (OfflineSpeech.isBundled(this, pack)) {
+            toast("中文模型已内置，首次转写时自动准备");
         } else if (SpeechModelDownload.canInstall(this, pack)) {
             installSpeechPack(pack, null);
         } else {
@@ -1264,26 +1682,30 @@ public class MainActivity extends Activity {
     }
 
     private void showSpeechDownload(OfflineSpeech.Pack pack) {
-        int status = SpeechModelDownload.status(this, pack);
+        var download = SpeechModelDownload.info(this, pack);
+        int status = download.state();
         boolean downloading = SpeechModelDownload.isDownloading(status);
         boolean mirror = SpeechModelDownload.usesMirror(this, pack);
-        String detail = downloading ? "当前来源：" + (mirror ? "备用镜像" : "官方源")
-            + "。系统通知中可查看进度，切换来源会重新下载。"
-            : status == DownloadManager.STATUS_FAILED ? "上次下载失败，可以重新下载或导入 ZIP。"
+        long percent = Math.min(100, download.bytes() * 100 / pack.bytes);
+        String detail = downloading ? download.detail(this) + " · " + percent + "%\n当前来源："
+            + (mirror ? "备用镜像" : "官方源") + "。切换来源会重新下载。"
+            : status == DownloadManager.STATUS_FAILED ? download.detail(this) + "。可换源重试或导入 ZIP。"
             : "语音包约 " + Math.round(pack.bytes / 1_000_000.0) + " MB。下载慢时可换源，或把电脑上的 ZIP 传到手机导入。";
         LinearLayout options = Ui.col(this);
         Ui.pad(options, 18);
         options.addView(Ui.label(this, detail));
         Ui.gap(options, 6);
         AiDialogs dialog = new AiDialogs(this, "本机识别");
-        boolean alternate = !downloading || !mirror;
+        boolean nextMirror = status != DownloadManager.STATUS_FAILED || !mirror;
+        boolean alternate = downloading ? !mirror : !nextMirror;
         TextView switchSource = Ui.textAction(this, alternate ? "使用备用镜像下载 ›" : "使用官方源下载 ›", null);
         options.addView(switchSource);
         dialog.setTitle(pack.label + "离线语音包").setView(options)
             .setNeutralButton("导入 ZIP", (d, w) -> pickSpeechModel(pack))
             .setNegativeButton("关闭", null);
         if (downloading) dialog.setPositiveButton("取消下载", (d, w) -> cancelSpeechDownload(pack));
-        else dialog.setPositiveButton("下载", (d, w) -> startSpeechDownload(pack, false));
+        else dialog.setPositiveButton(status == DownloadManager.STATUS_FAILED ? "换源重试" : "下载",
+            (d, w) -> startSpeechDownload(pack, nextMirror));
         AlertDialog shown = dialog.show();
         switchSource.setOnClickListener(view -> {
             shown.dismiss();
@@ -1320,7 +1742,7 @@ public class MainActivity extends Activity {
     private void installSpeechPack(OfflineSpeech.Pack pack, Uri uri) {
         Context context = getApplicationContext();
         Dialog progress = AiDialogs.loading(this, "安装" + pack.label + "离线语音包", "正在读取模型文件", false);
-        new Thread(() -> {
+        BackgroundWork.run(context, "安装离线语音包", () -> {
             String message;
             java.util.function.Consumer<String> status = stage -> handler.post(() -> {
                 if (!isFinishing() && !isDestroyed()) AiDialogs.updateDetail(progress, stage);
@@ -1346,7 +1768,7 @@ public class MainActivity extends Activity {
                 toast(result);
                 if (page == 3) show(3);
             });
-        }, "import-speech-model").start();
+        });
     }
 
     private void openTranscript(DataStore data, JSONObject source, String transcript) {
@@ -1442,18 +1864,33 @@ public class MainActivity extends Activity {
         DataStore current = new DataStore(this);
         JSONObject transcriptDoc = current.material(material.optString("transcript_doc"));
         String transcript = transcriptDoc == null ? "" : transcriptDoc.optString("content").trim();
+        if (!image && !transcriptOnly && !fresh && transcriptDoc != null
+                && transcript.equals(transcriptDoc.optString("transcript_generated"))
+                && RecordingTranscript.fragmented(transcriptDoc.optString("transcript_raw", transcript))) {
+            showUnclearTranscript(material, transcript);
+            return;
+        }
         String sourceField = image ? "recognized_text" : "transcript";
         String input = fresh ? "" : (transcript.isEmpty() ? material.optString(sourceField) : transcript);
         String id = material.optString("id");
         if (!mediaNotesInProgress.add(id)) { toast("这份资料正在处理"); return; }
         stopPlayer();
+        WorkCancellation cancellation = new WorkCancellation();
         Dialog progress = AiDialogs.loading(this, transcriptOnly ? "正在转写录音" : "正在生成总结",
-            image ? "正在识别图片" : "正在处理录音资料", false);
+            image ? "正在识别图片" : "正在处理录音资料", cancellation, () -> mediaNotesInProgress.remove(id));
         TokenDanceClient.makeMediaNote(getApplicationContext(), new File(material.optString("path")), image,
-            input, transcriptOnly, assist, vision,
+            RecordingMode.parse(material.optString("recordingMode")),
+            input, transcriptOnly, assist, vision, cancellation,
             new TokenDanceClient.MediaNoteCallback() {
                 private boolean reviewed;
-                private String recognizedImage;
+                private String recognizedSource;
+                private String evidence;
+                private String timeline;
+
+                @Override public void onSpeechEvidence(String text, String timestamps) {
+                    evidence = text;
+                    timeline = timestamps;
+                }
 
                 @Override public void onProgress(String stage) {
                     if (!isDestroyed() && !isFinishing()) AiDialogs.updateDetail(progress, stage);
@@ -1475,17 +1912,7 @@ public class MainActivity extends Activity {
                 }
 
                 @Override public void onSourceText(String sourceText) {
-                    if (transcriptOnly) return;
-                    if (image) {
-                        recognizedImage = sourceText;
-                        return;
-                    }
-                    DataStore latest = new DataStore(getApplicationContext());
-                    JSONObject source = latest.material(id);
-                    if (source == null) return;
-                    DataStore.put(source, sourceField, sourceText);
-                    latest.save();
-                    if (!isDestroyed() && !isFinishing()) store = latest;
+                    if (!transcriptOnly) recognizedSource = sourceText;
                 }
 
                 @Override public void onResponse(String answer) {
@@ -1503,12 +1930,22 @@ public class MainActivity extends Activity {
                         return;
                     }
                     String course = source.optString("course");
-                    if (recognizedImage != null) DataStore.put(source, "recognized_text", recognizedImage);
+                    if (recognizedSource != null) DataStore.put(source, sourceField, recognizedSource);
                     JSONObject doc = transcriptOnly ? RecordingTranscript.save(latest, source, answer,
                         reviewed ? RecordingTranscript.REVIEWED : RecordingTranscript.LOCAL)
                         : image ? ImageSummary.save(latest, source, existing, answer)
                         : latest.add(course, "文档", source.optString("title") + " · 总结",
                             MATERIAL_SOURCE_PREFIX + source.optString("title") + "\n\n" + answer, "");
+                    if (evidence != null && (!transcriptOnly
+                            || RecordingTranscript.paragraph(answer).equals(doc.optString("transcript_generated")))) {
+                        DataStore.put(doc, "transcript_raw", evidence);
+                        DataStore.put(doc, "transcript_tokens", timeline);
+                        latest.save();
+                    }
+                    if (!transcriptOnly && !image) {
+                        DataStore.put(doc, "recording_source_id", id);
+                        latest.save();
+                    }
                     if (visible) {
                         store = latest;
                         editMaterial(course, doc);
@@ -1537,7 +1974,7 @@ public class MainActivity extends Activity {
         ArrayList<Uri> uris=new ArrayList<>();if(data.getClipData()!=null){for(int i=0;i<data.getClipData().getItemCount();i++)uris.add(data.getClipData().getItemAt(i).getUri());}else if(data.getData()!=null)uris.add(data.getData());
         if(uris.size()>10){toast("每次最多导入 10 个文件，请重新选择");return;}
         final String course=pendingImportCourse;toast("正在导入资料……");
-        new Thread(()->{
+        BackgroundWork.run(getApplicationContext(), "导入图片或录音", ()->{
             ArrayList<String[]> copied=new ArrayList<>();int failed=0;
             for(Uri uri:uris){File target=null;try{
                 String mime=getContentResolver().getType(uri);if(mime==null||(!mime.startsWith("image/")&&!mime.startsWith("audio/")))throw new IOException("Unsupported media");
@@ -1548,11 +1985,12 @@ public class MainActivity extends Activity {
             }catch(Exception e){failed++;if(target!=null)target.delete();}}
             final int rejected=failed;
             runOnUiThread(()->{store=new DataStore(this);for(String[] item:copied)store.add(course,item[0],item[1],"从手机导入的原始资料",item[2]);if(!isDestroyed()){show(page);toast("已导入 "+copied.size()+" 份资料"+(rejected>0?"；"+rejected+" 份失败（仅支持图片/音频、单个不超过 100 MB）":""));}});
-        },"media-import").start();
+        });
     }
     @Override public Object onRetainNonConfigurationInstance() { return homeAi.retain(); }
 
     @Override protected void onDestroy() {
+        stopPlayer();
         homeAi.detach();
         if (backupProgress != null) backupProgress.dismiss();
         super.onDestroy();
@@ -1608,5 +2046,4 @@ public class MainActivity extends Activity {
         super.onPause();
     }
 
-    @Override protected void onStop(){super.onStop();stopPlayer();}
 }

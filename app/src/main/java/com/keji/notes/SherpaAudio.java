@@ -11,7 +11,6 @@ import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor;
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig;
 import com.k2fsa.sherpa.onnx.SpeechSegment;
 import com.k2fsa.sherpa.onnx.Vad;
-import com.k2fsa.sherpa.onnx.VadModelConfig;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -25,22 +24,37 @@ final class SherpaAudio {
     private static final int RATE = 16000;
     private static final int VAD_WINDOW = 512;
     enum Mode { TRANSCRIBE, DETECT, SPEAKERS, ENHANCE, SEPARATE }
+    enum Trial {
+        RAW_VAD("A · 原声 + 人声检测"), RAW("B · 原声、不筛选静音"),
+        GAIN("C · 动态增益"), DENOISE_GAIN("D · GTCRN 降噪与增益"),
+        FULL("E · GTCRN 降噪、增益和人声检测");
+
+        final String label;
+        Trial(String label) { this.label = label; }
+        boolean usesDenoiser() { return this == DENOISE_GAIN || this == FULL; }
+        boolean usesVad() { return this == RAW_VAD || this == FULL; }
+    }
     private final SherpaModels models;
 
     SherpaAudio(SherpaModels models) { this.models = models; }
 
+    String transcribeWithFunAsr(android.content.Context context, File source,
+                                java.util.function.Consumer<String> status, IntConsumer progress) throws Exception {
+        return analyze(source, Mode.TRANSCRIBE, progress, FunAsrModel.open(context, status));
+    }
+
     String analyze(File source, Mode mode, IntConsumer progress) throws Exception {
+        return analyze(source, mode, progress, null);
+    }
+
+    private String analyze(File source, Mode mode, IntConsumer progress, OfflineRecognizer supplied) throws Exception {
         Vad vad = null;
-        OfflineRecognizer recognizer = null;
+        OfflineRecognizer recognizer = supplied;
         SpeakerEmbeddingExtractor extractor = null;
         OfflineSpeechDenoiser denoiser = null;
         try {
-            VadModelConfig options = new VadModelConfig();
-            options.getSileroVadModelConfig().setModel(models.path(SherpaModels.VAD));
-            options.getSileroVadModelConfig().setThreshold(0.42f);
-            options.getSileroVadModelConfig().setMaxSpeechDuration(15f);
-            vad = new Vad(null, options);
-            if (mode == Mode.TRANSCRIBE) {
+            vad = models.openVad(0.30f);
+            if (mode == Mode.TRANSCRIBE && recognizer == null) {
                 OfflineRecognizerConfig config = new OfflineRecognizerConfig();
                 config.getModelConfig().getSenseVoice().setModel(models.path(SherpaModels.ASR));
                 config.getModelConfig().getSenseVoice().setLanguage("auto");
@@ -73,14 +87,20 @@ final class SherpaAudio {
             if (denoiser == null) SpeechAudio.prepare(mono);
             float[] samples = samples(mono);
             if (denoiser != null) samples = denoise(denoiser, samples);
+            int before = text.length();
             vad.reset();
             for (int start = 0; start < samples.length; start += VAD_WINDOW) {
                 float[] frame = Arrays.copyOfRange(samples, start, start + VAD_WINDOW);
                 vad.acceptWaveform(frame);
-                appendSegments(vad, recognizer, extractor, speakers, offset[0], samples.length, text);
             }
             vad.flush();
-            appendSegments(vad, recognizer, extractor, speakers, offset[0], samples.length, text);
+            appendSegments(vad, recognizer, extractor, speakers, offset[0], samples, text);
+            if (recognizer != null && before == text.length()) {
+                for (int start = 0; start < samples.length; start += 15 * RATE) {
+                    String words = recognize(recognizer, Arrays.copyOfRange(samples, start, Math.min(start + 15 * RATE, samples.length)));
+                    appendWords(text, words);
+                }
+            }
             offset[0] += samples.length;
         });
         if (text.length() == 0) throw new IOException("没有检测到可用的人声");
@@ -88,27 +108,84 @@ final class SherpaAudio {
     }
 
     private static void appendSegments(Vad vad, OfflineRecognizer recognizer, SpeakerEmbeddingExtractor extractor, List<float[]> speakers,
-                                       long offset, int length, StringBuilder text) throws Exception {
+                                       long offset, float[] waveform, StringBuilder text) throws Exception {
+        int consumed = 0;
         while (!vad.empty()) {
+            WorkCancellation.checkpoint();
             SpeechSegment segment = vad.front();
             vad.pop();
             long start = segment.getStart();
             float[] samples = segment.getSamples();
-            long end = Math.min(length, start + samples.length);
+            long end = Math.min(waveform.length, start + samples.length);
             if (end <= start) continue;
-            String words = recognizer == null ? "检测到人声" : recognize(recognizer, samples);
-            if (words.isEmpty()) continue;
             if (recognizer != null) {
-                if (text.length() > 0) text.append('\n');
-                text.append(words);
+                int left = Math.max(consumed, (int) start - RATE / 5);
+                int right = Math.min(waveform.length, (int) end + RATE / 5);
+                if (right > left) appendWords(text, recognize(recognizer, Arrays.copyOfRange(waveform, left, right)));
+                consumed = right;
                 continue;
             }
+            String words = "检测到人声";
+            if (words.isEmpty()) continue;
             text.append(time(offset + start)).append(" – ").append(time(offset + end));
             if (extractor != null) {
                 int speaker = identify(extractor, samples, speakers);
                 text.append(speaker < 0 ? " 说话人待确认" : " 说话人 " + (speaker + 1));
             }
             text.append('\n').append(words).append("\n\n");
+        }
+    }
+
+    private static void appendWords(StringBuilder text, String words) {
+        if (words.isEmpty()) return;
+        if (text.length() > 0) text.append('\n');
+        text.append(words);
+    }
+
+    static final class TrialProcessor implements AutoCloseable {
+        private final Trial trial;
+        private final Vad vad;
+        private final OfflineSpeechDenoiser denoiser;
+
+        TrialProcessor(SherpaModels models, Trial trial) throws IOException {
+            this.trial = trial;
+            Vad detector = trial.usesVad() ? models.openVad(0.30f) : null;
+            try {
+                denoiser = trial.usesDenoiser() ? new SherpaAudio(models).openDenoiser() : null;
+            } catch (IOException | RuntimeException | LinkageError error) {
+                if (detector != null) detector.release();
+                throw error;
+            }
+            vad = detector;
+        }
+
+        byte[] prepare(byte[] pcm) throws IOException {
+            if (denoiser != null) pcm = pcmBytes(denoise(denoiser, samples(pcm)), null);
+            if (trial != Trial.RAW && trial != Trial.RAW_VAD) SpeechAudio.prepare(pcm);
+            if (vad == null) return pcm;
+
+            float[] signal = samples(pcm);
+            vad.reset();
+            for (int cursor = 0; cursor < signal.length; cursor += VAD_WINDOW) {
+                vad.acceptWaveform(Arrays.copyOfRange(signal, cursor, cursor + VAD_WINDOW));
+            }
+            vad.flush();
+            if (vad.empty()) return pcm;
+            byte[] filtered = new byte[pcm.length];
+            while (!vad.empty()) {
+                WorkCancellation.checkpoint();
+                SpeechSegment segment = vad.front();
+                vad.pop();
+                int left = (int) Math.max(0, segment.getStart() - RATE / 4);
+                int right = (int) Math.min(signal.length, segment.getStart() + segment.getSamples().length + RATE / 4);
+                if (right > left) System.arraycopy(pcm, left * 2, filtered, left * 2, (right - left) * 2);
+            }
+            return filtered;
+        }
+
+        @Override public void close() {
+            if (denoiser != null) denoiser.release();
+            if (vad != null) vad.release();
         }
     }
 
@@ -165,26 +242,45 @@ final class SherpaAudio {
     }
 
     void audioTracks(File source, File voice, File background, IntConsumer progress) throws Exception {
-        OfflineSpeechDenoiser model = openDenoiser();
+        OfflineSpeechDenoiser model = models.has(SherpaModels.DENOISE) ? openDenoiser() : null;
+        if (background != null && model == null) throw new IOException("请先导入 GTCRN 降噪模型");
         try (WaveOutput speech = new WaveOutput(voice);
              WaveOutput residual = background == null ? null : new WaveOutput(background)) {
             MediaNoteInputs.eachAudioPart(source, (number, pcm, size, rate, channels) -> {
                 progress.accept(number);
-                float[] original = samples(OfflineSpeech.monoPcm(pcm, size, rate, channels));
-                float[] enhanced = denoise(model, original);
+                byte[] mono = OfflineSpeech.monoPcm(pcm, size, rate, channels);
+                float[] original = samples(mono);
+                float[] enhanced;
+                if (model == null) {
+                    enhanced = samples(SpeechAudio.prepare(mono).samples);
+                } else {
+                    enhanced = denoise(model, original);
+                    if (background == null) enhanced = samples(SpeechAudio.prepare(pcmBytes(enhanced, null)).samples);
+                }
                 speech.write(enhanced, null);
                 if (residual != null) residual.write(original, enhanced);
             });
             if (speech.bytes == 0) throw new IOException("没有可处理的录音");
         } finally {
-            model.release();
+            if (model != null) model.release();
         }
+    }
+
+    private static byte[] pcmBytes(float[] primary, float[] subtract) {
+        byte[] pcm = new byte[primary.length * 2];
+        for (int i = 0; i < primary.length; i++) {
+            float value = primary[i] - (subtract == null ? 0f : subtract[i]);
+            int sample = Math.round(Math.max(-1f, Math.min(32767f / 32768f, value)) * 32768);
+            pcm[i * 2] = (byte) sample;
+            pcm[i * 2 + 1] = (byte) (sample >> 8);
+        }
+        return pcm;
     }
 
     private OfflineSpeechDenoiser openDenoiser() throws IOException {
         OfflineSpeechDenoiserConfig options = new OfflineSpeechDenoiserConfig();
-        options.getModel().getGtcrn().setModel(models.path(SherpaModels.DENOISE));
-        return new OfflineSpeechDenoiser(null, options);
+        options.getModel().getGtcrn().setModel(models.location(SherpaModels.DENOISE));
+        return new OfflineSpeechDenoiser(models.assetManager(SherpaModels.DENOISE), options);
     }
 
     private static float[] denoise(OfflineSpeechDenoiser model, float[] original) throws IOException {
@@ -220,13 +316,7 @@ final class SherpaAudio {
         }
 
         void write(float[] primary, float[] subtract) throws IOException {
-            byte[] pcm = new byte[primary.length * 2];
-            for (int i = 0; i < primary.length; i++) {
-                float value = primary[i] - (subtract == null ? 0f : subtract[i]);
-                int sample = Math.round(Math.max(-1f, Math.min(32767f / 32768f, value)) * 32768);
-                pcm[i * 2] = (byte) sample;
-                pcm[i * 2 + 1] = (byte) (sample >> 8);
-            }
+            byte[] pcm = pcmBytes(primary, subtract);
             if (bytes + pcm.length > Integer.MAX_VALUE - 44) throw new IOException("录音过长，请分段处理");
             output.write(pcm);
             bytes += pcm.length;

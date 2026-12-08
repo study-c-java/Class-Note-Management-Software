@@ -43,7 +43,10 @@ public final class DataStore {
         for (int i = 0; i < materials.length(); i++) {
             JSONObject source = materials.optJSONObject(i);
             String documentId = source.optString("transcript_doc");
-            if (!documentId.isEmpty() && material(documentId) == null) clearTranscript(source);
+            if (documentId.isEmpty()) continue;
+            JSONObject document = material(documentId);
+            if (document == null) clearTranscript(source);
+            else RecordingTranscript.reflowGenerated(source, document);
         }
         for(int i=0;i<courses.length();i++){
             JSONObject c=courses.optJSONObject(i);
@@ -85,6 +88,33 @@ public final class DataStore {
             if ("录音".equals(item.optString("type")) && id.equals(item.optString("transcript_doc"))) return item;
         }
         return null;
+    }
+
+    JSONObject recordingForDocument(String id) {
+        JSONObject transcriptSource = recordingForTranscript(id);
+        if (transcriptSource != null) return transcriptSource;
+        JSONObject doc = material(id);
+        if (doc == null) return null;
+        String linked = doc.optString("recording_source_id");
+        if (!linked.isEmpty()) {
+            JSONObject recording = material(linked);
+            return recording != null && "录音".equals(recording.optString("type")) ? recording : null;
+        }
+        String body = doc.optString("content");
+        String title = doc.optString("title");
+        if (!title.endsWith(" · 总结") || !body.contains("\n\n原始转写\n")) return null;
+        JSONObject match = null;
+        for (int i = 0; i < materials.length(); i++) {
+            JSONObject item = materials.optJSONObject(i);
+            String sourceTitle = item.optString("title");
+            if ("录音".equals(item.optString("type")) && item.optString("course").equals(doc.optString("course"))
+                    && title.equals(sourceTitle + " · 总结")
+                    && body.startsWith(MainActivity.MATERIAL_SOURCE_PREFIX + sourceTitle + "\n\n")) {
+                if (match != null) return null;
+                match = item;
+            }
+        }
+        return match;
     }
     void removeMaterial(int index) {
         String id = materials.optJSONObject(index).optString("id");

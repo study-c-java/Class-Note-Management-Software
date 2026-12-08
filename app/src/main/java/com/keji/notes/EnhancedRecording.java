@@ -3,163 +3,158 @@ package com.keji.notes;
 import android.annotation.SuppressLint;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
-import android.media.MediaCodec;
-import android.media.MediaCodecInfo;
-import android.media.MediaFormat;
-import android.media.MediaMuxer;
-import android.media.MediaRecorder;
+import android.media.AudioTimestamp;
+import android.media.audiofx.AutomaticGainControl;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import java.io.File;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
+import java.io.RandomAccessFile;
 import java.util.function.Consumer;
 
-/** Captures mono PCM, adjusts quiet input, and writes the same M4A format used by the recorder. */
+/** Saves the captured 16 kHz mono PCM as WAV and measures the input before processing. */
 final class EnhancedRecording {
-    private static final int SAMPLE_RATE = 16000;
-    private static final int FRAME_SAMPLES = SAMPLE_RATE / 50;
-    private static final long CODEC_TIMEOUT_US = 10_000;
+    private static final int RATE = 16000;
+    private static final int FRAME_SAMPLES = RATE / 50;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AudioRecord input;
-    private final MediaCodec encoder;
-    private final MediaMuxer muxer;
+    private final File destination;
+    private final AutomaticGainControl gainControl;
+    private final String gainControlState;
     private final Consumer<Boolean> finished;
-    private final MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
     private volatile boolean stopping;
-    private int track = -1;
-    private boolean wroteSamples;
-    private double gain = 1;
+    private volatile Meter meter = new Meter(0, 0, 0, 0, false);
+    private long sampleCount, clipped, activeFrames, frameCount, squares;
+    private int peak;
+    private boolean interrupted;
+    private boolean discontinuity;
 
-    @SuppressLint("MissingPermission") // RecordingService starts only after microphone permission is granted.
-    static EnhancedRecording start(File destination, Consumer<Boolean> finished) throws IOException {
-        int minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT);
+    record Meter(double rms, int peak, double clipping, double activeRatio, boolean recentClipping) {}
+
+    Meter meter() { return meter; }
+    boolean interrupted() { return interrupted; }
+    boolean discontinuity() { return discontinuity; }
+    String gainControlState() { return gainControlState; }
+
+    @SuppressLint("MissingPermission") // The service starts only after microphone permission is granted.
+    static EnhancedRecording start(File destination, int source, Consumer<Boolean> finished) throws IOException {
+        int minimum = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minimum <= 0) throw new IOException("Microphone format unavailable");
-        AudioRecord input = new AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT, Math.max(minimum, FRAME_SAMPLES * 8));
-        MediaCodec encoder = null;
-        MediaMuxer muxer = null;
+        AudioRecord input = new AudioRecord(source, RATE, AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT, Math.max(minimum * 2, RATE / 2));
+        AutomaticGainControl control = null;
         try {
             if (input.getState() != AudioRecord.STATE_INITIALIZED) throw new IOException("Microphone unavailable");
-            MediaFormat format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, SAMPLE_RATE, 1);
-            format.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
-            format.setInteger(MediaFormat.KEY_BIT_RATE, 48000);
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, FRAME_SAMPLES * 2);
-            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
-            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            encoder.start();
-            muxer = new MediaMuxer(destination.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            String gainState = "unavailable";
+            if (AutomaticGainControl.isAvailable()) {
+                try {
+                    control = AutomaticGainControl.create(input.getAudioSessionId());
+                    if (control != null) {
+                        if (control.getEnabled() && control.hasControl()) control.setEnabled(false);
+                        gainState = control.getEnabled() ? "on" : "off";
+                    }
+                } catch (RuntimeException ignored) {
+                    gainState = "unknown";
+                }
+            }
             input.startRecording();
             if (input.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new IOException("Microphone did not start");
-            EnhancedRecording recording = new EnhancedRecording(input, encoder, muxer, finished);
-            new Thread(recording::record, "classroom-audio-encoder").start();
+            EnhancedRecording recording = new EnhancedRecording(input, destination, control, gainState, finished);
+            new Thread(recording::record, "classroom-pcm-recording").start();
             return recording;
         } catch (IOException | RuntimeException error) {
+            if (control != null) control.release();
             input.release();
-            if (encoder != null) encoder.release();
-            if (muxer != null) muxer.release();
             throw error;
         }
     }
 
-    private EnhancedRecording(AudioRecord input, MediaCodec encoder, MediaMuxer muxer, Consumer<Boolean> finished) {
+    private EnhancedRecording(AudioRecord input, File destination, AutomaticGainControl gainControl,
+                              String gainControlState, Consumer<Boolean> finished) {
         this.input = input;
-        this.encoder = encoder;
-        this.muxer = muxer;
+        this.destination = destination;
+        this.gainControl = gainControl;
+        this.gainControlState = gainControlState;
         this.finished = finished;
     }
 
-    void stop() {
-        stopping = true;
-    }
+    void stop() { stopping = true; }
 
     private void record() {
         boolean saved = false;
-        try {
+        try (RandomAccessFile output = new RandomAccessFile(destination, "rw")) {
+            output.setLength(0);
+            output.write(TokenDanceClient.waveBytes(new byte[0]));
             short[] samples = new short[FRAME_SAMPLES];
-            long frames = 0;
-            while (!stopping) {
+            byte[] bytes = new byte[FRAME_SAMPLES * 2];
+            double recentRms = 0;
+            double recentClip = 0;
+            AudioTimestamp timestamp = new AudioTimestamp();
+            long previousPosition = -1;
+            long previousRead = 0;
+            long nextTimestampCheck = RATE;
+            while (!stopping && sampleCount < (Integer.MAX_VALUE - 44L) / 2) {
                 int count = input.read(samples, 0, samples.length, AudioRecord.READ_BLOCKING);
-                if (count <= 0) throw new IOException("Microphone read failed");
-                gain = enhance(samples, count, gain);
-                queue(samples, count, frames);
-                frames += count;
-                drain(0);
+                if (count <= 0) throw new IOException("Microphone read failed: " + count);
+                long frameSquares = 0;
+                long previousClipped = clipped;
+                for (int i = 0; i < count; i++) {
+                    int value = samples[i];
+                    int magnitude = Math.abs(value);
+                    peak = Math.max(peak, magnitude);
+                    if (magnitude >= 32700) clipped++;
+                    frameSquares += (long) value * value;
+                    bytes[2 * i] = (byte) value;
+                    bytes[2 * i + 1] = (byte) (value >> 8);
+                }
+                output.write(bytes, 0, count * 2);
+                squares += frameSquares;
+                sampleCount += count;
+                frameCount++;
+                if (sampleCount >= nextTimestampCheck) {
+                    nextTimestampCheck += RATE;
+                    if (input.getTimestamp(timestamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
+                        if (previousPosition >= 0 && timestamp.framePosition > previousPosition
+                                && timestamp.framePosition - previousPosition - (sampleCount - previousRead) > RATE / 8) {
+                            discontinuity = true;
+                        }
+                        previousPosition = timestamp.framePosition;
+                        previousRead = sampleCount;
+                    }
+                }
+                double rms = Math.sqrt((double) frameSquares / count);
+                if (rms >= 120) activeFrames++;
+                recentRms = Math.max(rms, recentRms * 0.96);
+                recentClip = Math.max((double) (clipped - previousClipped) / count, recentClip * 0.97);
+                meter = new Meter(recentRms, peak, (double) clipped / sampleCount, (double) activeFrames / frameCount, recentClip >= 0.01);
             }
-            input.stop();
-            queue(samples, 0, frames);
-            long deadline = SystemClock.elapsedRealtime() + 3000;
-            while (!drain(CODEC_TIMEOUT_US)) {
-                if (SystemClock.elapsedRealtime() >= deadline) throw new IOException("Audio encoder did not finish");
-            }
-            if (track >= 0 && wroteSamples && frames > 0) {
-                muxer.stop();
-                saved = true;
-            }
-        } catch (IOException | RuntimeException ignored) {
-            // A failed encoder may leave an incomplete container.
+            saved = finishWave(output);
+        } catch (IOException | RuntimeException error) {
+            interrupted = true;
+            android.util.Log.w("Recording", "PCM capture was interrupted", error);
+            // Finalize the readable PCM prefix after an input failure.
+            try (RandomAccessFile output = new RandomAccessFile(destination, "rw")) {
+                saved = finishWave(output);
+            } catch (IOException ignored) { }
         } finally {
+            if (gainControl != null) gainControl.release();
             input.release();
-            encoder.release();
-            muxer.release();
             boolean completed = saved;
             main.post(() -> finished.accept(completed));
         }
     }
 
-    static double enhance(short[] samples, int count, double previousGain) {
-        int peak = 0;
-        long sum = 0;
-        long squares = 0;
-        for (int i = 0; i < count; i++) {
-            int sample = samples[i];
-            peak = Math.max(peak, Math.abs(sample));
-            sum += sample;
-            squares += (long) sample * sample;
-        }
-        double mean = (double) sum / count;
-        double rms = Math.sqrt(Math.max(0, (double) squares / count - mean * mean));
-        double desired = rms < 16 ? 1 : Math.max(1, Math.min(6, 1800 / rms));
-        double gain = previousGain + (desired - previousGain) * (desired > previousGain ? 0.18 : 0.36);
-        if (peak > 0) gain = Math.max(1, Math.min(gain, 28_000.0 / peak));
-        for (int i = 0; i < count; i++) samples[i] = (short) Math.round(samples[i] * gain);
-        return gain;
+    private boolean finishWave(RandomAccessFile output) throws IOException {
+        if (sampleCount == 0) return false;
+        int bytes = (int) (sampleCount * 2);
+        output.setLength(44L + bytes);
+        output.seek(4);
+        output.writeInt(Integer.reverseBytes(bytes + 36));
+        output.seek(40);
+        output.writeInt(Integer.reverseBytes(bytes));
+        return true;
     }
 
-    private void queue(short[] samples, int count, long frames) throws IOException {
-        int index = encoder.dequeueInputBuffer(CODEC_TIMEOUT_US);
-        long deadline = SystemClock.elapsedRealtime() + 3000;
-        while (index < 0) {
-            drain(0);
-            if (SystemClock.elapsedRealtime() >= deadline) throw new IOException("Audio encoder input stalled");
-            index = encoder.dequeueInputBuffer(CODEC_TIMEOUT_US);
-        }
-        ByteBuffer buffer = encoder.getInputBuffer(index).order(ByteOrder.LITTLE_ENDIAN);
-        buffer.clear();
-        for (int i = 0; i < count; i++) buffer.putShort(samples[i]);
-        encoder.queueInputBuffer(index, 0, count * 2, frames * 1_000_000 / SAMPLE_RATE,
-            count == 0 ? MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0);
-    }
-
-    private boolean drain(long timeout) {
-        while (true) {
-            int index = encoder.dequeueOutputBuffer(bufferInfo, timeout);
-            if (index == MediaCodec.INFO_TRY_AGAIN_LATER) return false;
-            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                track = muxer.addTrack(encoder.getOutputFormat());
-                muxer.start();
-            } else if (index >= 0) {
-                boolean eos = (bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
-                if (bufferInfo.size > 0 && (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                    muxer.writeSampleData(track, encoder.getOutputBuffer(index), bufferInfo);
-                    wroteSamples = true;
-                }
-                encoder.releaseOutputBuffer(index, false);
-                if (eos) return true;
-            }
-        }
-    }
+    long durationSeconds() { return sampleCount / RATE; }
+    double overallRms() { return sampleCount == 0 ? 0 : Math.sqrt((double) squares / sampleCount); }
 }

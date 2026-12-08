@@ -55,7 +55,8 @@ final class ReviewPage {
         java.util.function.BiConsumer<String, String> saveGeneration = (text, result) -> {
             if (!generation.equals(a.store.prefs.getString(LocalBackup.GENERATION, ""))) return;
             checklists.save(subject, DataStore.object("name", savedName, "source", text, "result", result));
-            if (a.page == 2 && subject.equals(a.store.prefs.getString(ReviewChecklists.ACTIVE, ""))) a.show(2);
+            if (!a.isFinishing() && !a.isDestroyed() && a.page == 2
+                    && subject.equals(a.store.prefs.getString(ReviewChecklists.ACTIVE, ""))) a.show(2);
         };
         LinearLayout actionRow = Ui.row(a);
         LinearLayout.LayoutParams primary = new LinearLayout.LayoutParams(0, -2, 1);
@@ -77,14 +78,15 @@ final class ReviewPage {
                 return;
             }
 
-            Dialog pd = AiDialogs.loading(a, "正在生成复习内容", TokenDanceClient.getModel(a), false);
+            WorkCancellation cancellation = new WorkCancellation();
+            Dialog pd = AiDialogs.loading(a, "正在生成复习内容", TokenDanceClient.getModel(a), cancellation, () -> {});
 
             String sys = "你是一位资深大学教授与学习方法专家。请根据学生的课堂笔记内容，提炼出核心复习要点并生成启发式思考题。\n请严格按以下格式输出：\n【复习清单】\n回顾：知识点1\n回顾：知识点2\n...\n【自测思考】\n1. 题目...\n2. 题目...";
-            TokenDanceClient.chat(a, text, sys, new TokenDanceClient.ChatCallback() {
+            TokenDanceClient.chat(a, text, sys, cancellation, new TokenDanceClient.ChatCallback() {
                 @Override public void onResponse(String result) {
+                    saveGeneration.accept(text, result);
                     if (a.isFinishing() || a.isDestroyed()) return;
                     pd.dismiss();
-                    saveGeneration.accept(text, result);
                     a.toast(subjectName + "的复习清单已生成");
                 }
                 @Override public void onError(String message) {

@@ -8,16 +8,20 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.media.AudioManager;
 import android.media.MediaRecorder;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.SystemClock;
 import java.io.File;
 import java.io.IOException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.UUID;
+import java.util.EnumSet;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -35,11 +39,38 @@ public final class RecordingService extends Service {
     static Listener listener;
     private static String activeId;
     private static long startedAt;
+    private static boolean weakInput;
+    private static boolean clippingInput;
+    private static EnumSet<RecordingMode> modes = EnumSet.of(RecordingMode.NORMAL);
+    private final Handler meter = new Handler(Looper.getMainLooper());
+    private int quietSamples;
+    private final Runnable monitorInput = new Runnable() {
+        @Override public void run() {
+            if (!isRecording() || stopping) return;
+            double level;
+            try {
+                level = enhanced != null ? enhanced.meter().rms() : recorder.getMaxAmplitude() / 3.0;
+            } catch (RuntimeException unavailable) {
+                meter.postDelayed(this, 1000);
+                return;
+            }
+            quietSamples = level < 120 ? quietSamples + 1 : 0;
+            boolean weak = quietSamples >= 3;
+            boolean clipping = enhanced != null && enhanced.meter().recentClipping();
+            if (weak != weakInput || clipping != clippingInput) {
+                weakInput = weak;
+                clippingInput = clipping;
+                getSystemService(NotificationManager.class).notify(NOTIFICATION, notification(activeId));
+            }
+            meter.postDelayed(this, 1000);
+        }
+    };
     private MediaRecorder recorder;
     private EnhancedRecording enhanced;
     private boolean stopping;
     private boolean assignCourse;
     private File output;
+    private int captureSource;
 
     static boolean isRecording() {
         return activeId != null;
@@ -49,8 +80,17 @@ public final class RecordingService extends Service {
         return (SystemClock.elapsedRealtime() - startedAt) / 1000;
     }
 
-    static void start(Context context) {
-        context.startForegroundService(new Intent(context, RecordingService.class).setAction(START));
+    static String inputHint() {
+        if (weakInput) return "近几秒收音偏弱，请将麦克风朝向声源或适当靠近";
+        if (clippingInput) return "录音出现削波，请稍微远离声源";
+        return modes.contains(RecordingMode.NOISY) ? "尽量使麦克风远离主要噪声源" : "请将手机麦克风朝向声源";
+    }
+
+    static String modeLabel() { return RecordingMode.labels(modes); }
+
+    static void start(Context context, EnumSet<RecordingMode> modes) {
+        context.startForegroundService(new Intent(context, RecordingService.class).setAction(START)
+            .putExtra("recordingMode", RecordingMode.encode(modes)));
     }
 
     static void stop(Context context) {
@@ -65,7 +105,7 @@ public final class RecordingService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && START.equals(intent.getAction())) {
-            if (!isRecording()) startRecording();
+            if (!isRecording()) startRecording(RecordingMode.parse(intent.getStringExtra("recordingMode")));
         } else if (intent != null && STOP.equals(intent.getAction()) && isRecording()) {
             if (stopIntent(this, activeId).getData().equals(intent.getData())) {
                 finishRecording(intent.getBooleanExtra("chooseCourse", false));
@@ -76,10 +116,13 @@ public final class RecordingService extends Service {
         return START_NOT_STICKY;
     }
 
-    private void startRecording() {
+    private void startRecording(EnumSet<RecordingMode> selected) {
         String id = UUID.randomUUID().toString();
         File media = new File(getFilesDir(), "media");
-        output = new File(media, "audio_" + id + ".m4a");
+        output = new File(media, "audio_" + id + ".wav");
+        modes = selected;
+        weakInput = false;
+        clippingInput = false;
         try {
             Notification notification = notification(id);
             if (Build.VERSION.SDK_INT >= 29) {
@@ -88,17 +131,25 @@ public final class RecordingService extends Service {
                 startForeground(NOTIFICATION, notification);
             }
             if (!media.isDirectory() && !media.mkdirs()) throw new IOException("录音目录不可用");
-            try {
-                enhanced = EnhancedRecording.start(output, this::completeRecording);
-            } catch (IOException | RuntimeException unavailable) {
+            for (int source : RecordingMode.sources(selected, getSystemService(AudioManager.class))) {
                 try {
-                    recorder = startRecorder(MediaRecorder.AudioSource.MIC);
-                } catch (IOException | RuntimeException micUnavailable) {
-                    recorder = startRecorder(MediaRecorder.AudioSource.VOICE_RECOGNITION);
+                    enhanced = EnhancedRecording.start(output, source, this::completeRecording);
+                    captureSource = source;
+                    break;
+                } catch (IOException | RuntimeException unavailable) {
+                    android.util.Log.d("Recording", "PCM source unavailable: " + source);
                 }
+            }
+            if (enhanced == null) {
+                output = new File(media, "audio_" + id + ".m4a");
+                captureSource = MediaRecorder.AudioSource.MIC;
+                recorder = startRecorder(captureSource);
             }
             activeId = id;
             startedAt = SystemClock.elapsedRealtime();
+            quietSamples = 0;
+            weakInput = false;
+            meter.postDelayed(monitorInput, 1000);
         } catch (IOException | RuntimeException error) {
             output.delete();
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -136,7 +187,8 @@ public final class RecordingService extends Service {
         PendingIntent stop = PendingIntent.getService(this, 0, stopIntent(this, id), PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_capture_audio)
-            .setContentTitle("课拾正在录音").setContentText("结束后保存到最近记录")
+            .setContentTitle("课拾 · " + modeLabel()).setContentText(inputHint())
+            .setStyle(new Notification.BigTextStyle().bigText(inputHint()))
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).setUsesChronometer(true)
             .addAction(new Notification.Action.Builder(null, "停止并保存", stop).build());
         if (Build.VERSION.SDK_INT >= 31) builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
@@ -166,8 +218,11 @@ public final class RecordingService extends Service {
 
     private void completeRecording(boolean saved) {
         String id = activeId;
-        long seconds = elapsedSeconds();
+        EnhancedRecording completed = enhanced;
+        long seconds = completed == null ? elapsedSeconds() : completed.durationSeconds();
         activeId = null;
+        meter.removeCallbacks(monitorInput);
+        weakInput = false;
         enhanced = null;
         stopping = false;
         boolean chooseCourse = assignCourse;
@@ -175,14 +230,27 @@ public final class RecordingService extends Service {
         if (saved) {
             JSONObject material = DataStore.object("id", id, "course", "", "type", "录音",
                 "title", "", "durationSeconds", Long.toString(seconds), "content", "", "path", output.getAbsolutePath(),
-                "date", LocalDateTime.now().format(DateTimeFormatter.ofPattern("MM-dd HH:mm")));
+                "date", LocalDateTime.now().format(DateTimeFormatter.ofPattern("MM-dd HH:mm")),
+                "recordingMode", RecordingMode.encode(modes), "captureSource", Integer.toString(captureSource));
+            if (completed != null) {
+                EnhancedRecording.Meter levels = completed.meter();
+                DataStore.put(material, "captureRms", Double.toString(completed.overallRms()));
+                DataStore.put(material, "capturePeak", Integer.toString(levels.peak()));
+                DataStore.put(material, "captureClipping", Double.toString(levels.clipping()));
+                DataStore.put(material, "captureActivity", Double.toString(levels.activeRatio()));
+                DataStore.put(material, "captureAgc", completed.gainControlState());
+                DataStore.put(material, "captureInterrupted", Boolean.toString(completed.interrupted()));
+                DataStore.put(material, "captureTimingGap", Boolean.toString(completed.discontinuity()));
+            }
             getSharedPreferences("keji", MODE_PRIVATE).edit().putString(RESULT, material.toString()).apply();
         } else {
             output.delete();
         }
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
-        notifyListener(saved && chooseCourse, saved ? "" : "录音过短或已中断，请重试");
+        String message = !saved ? "录音过短或已中断，请重试"
+            : completed != null && completed.interrupted() ? "录音意外中断，已保留可读取的片段" : "";
+        notifyListener(saved && chooseCourse, message);
     }
 
     // Add the completed recording when the main screen owns a fresh data store.

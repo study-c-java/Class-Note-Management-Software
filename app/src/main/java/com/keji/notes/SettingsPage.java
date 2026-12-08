@@ -13,6 +13,7 @@ import android.net.Uri;
 import android.os.PersistableBundle;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup.LayoutParams;
 import android.view.Window;
 import android.view.WindowManager;
@@ -125,6 +126,9 @@ final class SettingsPage {
             () -> a.manageSpeechPack(OfflineSpeech.Pack.ENGLISH));
         Ui.gap(speech, 8);
         speech.addView(Ui.button(a, "离线语音处理模型", false, a::manageSherpaModels));
+        Ui.gap(speech, 8);
+        speech.addView(Ui.button(a, FunAsrModel.available(a)
+            ? "离线转写模型 · Fun-ASR-Nano" : "选择离线转写模型", false, a::manageFunAsrModel));
         Ui.addCard(body, speech);
 
         LinearLayout online = Ui.card(a);
@@ -141,7 +145,9 @@ final class SettingsPage {
             online.addView(Ui.label(a, TokenDanceClient.getSpeechModel(a)));
             Ui.gap(online, 8);
             online.addView(Ui.button(a, "选择转写模型", false, () -> chooseSpeechModel(a)));
-            if (!TokenDanceClient.supportsCloudSpeech(a)) {
+            if (Qwen3Asr.isModel(TokenDanceClient.getSpeechModel(a))) {
+                online.addView(Ui.textAction(a, "配置 Qwen3-ASR 服务 ›", () -> configureQwen3Asr(a, () -> a.show(3))));
+            } else if (!TokenDanceClient.supportsCloudSpeech(a)) {
                 online.addView(Ui.textAction(a, "连接 TokenDance ›", () -> a.openSettingsSection(Section.AI)));
             }
             Switch aiReview = speechSwitch(a, "用 AI 校订转写文字", TokenDanceClient.allowsTranscriptCopyedit(a.store.prefs));
@@ -165,17 +171,210 @@ final class SettingsPage {
     }
 
     private static void chooseSpeechModel(MainActivity activity) {
-        String[] models = {TokenDanceSpeech.QWEN_MODEL, TokenDanceSpeech.FILE_MODEL};
-        String[] labels = {"通义千问实时转写（默认）\n" + models[0], "通义千问文件转写（HTTPS）\n" + models[1]};
-        int selected = models[1].equals(TokenDanceClient.getSpeechModel(activity)) ? 1 : 0;
+        chooseSpeechModel(activity, () -> activity.show(3));
+    }
+
+    static void chooseSpeechModel(MainActivity activity, Runnable selectedModel) {
+        String[] models = {Qwen3Asr.SMALL, Qwen3Asr.LARGE, TokenDanceSpeech.FILE_MODEL, TokenDanceSpeech.QWEN_MODEL};
+        String[] labels = {"Qwen3-ASR 0.6B · 自建服务", "Qwen3-ASR 1.7B · 自建服务",
+            "Qwen3-ASR Flash · TokenDance", "千问实时转写 · TokenDance"};
+        int selected = java.util.Arrays.asList(models).indexOf(TokenDanceClient.getSpeechModel(activity));
         AiDialogs dialog = new AiDialogs(activity);
         dialog.setTitle("选择转写模型")
             .setAdapter(dialog.options(labels, selected), (d, which) -> {
-                TokenDanceClient.setSpeechModel(activity, models[which]);
                 d.dismiss();
-                activity.show(3);
+                Runnable apply = () -> {
+                    TokenDanceClient.setSpeechModel(activity, models[which]);
+                    selectedModel.run();
+                };
+                if (Qwen3Asr.isModel(models[which]) && Qwen3Asr.endpoint(activity).isEmpty()) configureQwen3Asr(activity, apply);
+                else apply.run();
             })
             .setNegativeButton("取消", null).show();
+    }
+
+    static void configureQwen3Asr(MainActivity activity, Runnable saved) {
+        LinearLayout form = Ui.col(activity);
+        Ui.pad(form, 18);
+        form.addView(Ui.label(activity, "填写电脑启动窗口里的 Qwen3-ASR 服务地址和 API Key。同一局域网可以使用 http:// 地址。"));
+        Ui.gap(form, 8);
+        EditText address = Ui.input(activity, "服务地址，如 http://192.168.1.10:8000/v1", Qwen3Asr.endpoint(activity));
+        address.setSingleLine(true);
+        address.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        form.addView(address);
+        Ui.gap(form, 8);
+        EditText key = Ui.input(activity, Qwen3Asr.hasKey(activity) ? "API Key 已保存" : "API Key（服务要求时填写）", "");
+        key.setSingleLine(true);
+        key.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        form.addView(key);
+        android.widget.CheckBox clear = new android.widget.CheckBox(activity);
+        clear.setText("清除已保存的 API Key");
+        if (Qwen3Asr.hasKey(activity)) form.addView(clear);
+        TextView testResult = Ui.label(activity, "");
+        testResult.setVisibility(View.GONE);
+        TextView test = Ui.textAction(activity, "测试连接 ›", null);
+        test.setOnClickListener(view -> {
+            Qwen3Asr.Connection connection;
+            try {
+                connection = Qwen3Asr.draftConnection(activity, address.getText().toString(),
+                    key.getText().toString().trim(), clear.isChecked());
+            } catch (Exception failure) {
+                testResult.setVisibility(View.VISIBLE);
+                testResult.setText(Qwen3Asr.connectionError(failure));
+                return;
+            }
+            test.setEnabled(false);
+            testResult.setVisibility(View.VISIBLE);
+            testResult.setText("正在检查电脑服务…");
+            String model = TokenDanceClient.getSpeechModel(activity);
+            new Thread(() -> {
+                String result;
+                try {
+                    result = Qwen3Asr.testConnection(connection, model);
+                } catch (Exception failure) {
+                    result = Qwen3Asr.connectionError(failure);
+                }
+                String message = result;
+                activity.runOnUiThread(() -> {
+                    test.setEnabled(true);
+                    testResult.setText(message);
+                });
+            }, "qwen-asr-connection-test").start();
+        });
+        form.addView(test);
+        form.addView(testResult);
+        LinearLayout header = Ui.row(activity);
+        header.setPadding(0, 0, Ui.dp(activity, 12), 0);
+        header.addView(AiDialogs.header(activity, "配置 Qwen3-ASR", "联网转写"),
+            new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
+        TextView help = Ui.text(activity, "?", 16, Ui.accent, true);
+        help.setGravity(Gravity.CENTER);
+        help.setContentDescription("Qwen3-ASR 自建服务使用说明");
+        help.setFocusable(true);
+        GradientDrawable circle = Ui.shape(Color.TRANSPARENT, Ui.dp(activity, 14));
+        circle.setStroke(Ui.dp(activity, 1), Ui.accent);
+        help.setBackground(new android.graphics.drawable.InsetDrawable(circle, Ui.dp(activity, 10)));
+        help.setOnClickListener(view -> showQwen3AsrGuide(activity));
+        header.addView(help, new LinearLayout.LayoutParams(Ui.dp(activity, 48), Ui.dp(activity, 48)));
+        AlertDialog dialog = new AiDialogs(activity, "联网转写").setCustomTitle(header)
+            .setView(Ui.scroll(activity, form)).setNegativeButton("取消", null)
+            .setPositiveButton("保存服务", null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            try {
+                Qwen3Asr.save(activity, address.getText().toString(), key.getText().toString().trim(), clear.isChecked());
+                dialog.dismiss();
+                saved.run();
+            } catch (IllegalArgumentException invalid) {
+                activity.toast(invalid.getMessage());
+            } catch (Exception failure) {
+                activity.toast("无法保存 Qwen3-ASR 服务配置");
+            }
+        });
+    }
+
+    private static void showQwen3AsrGuide(MainActivity activity) {
+        LinearLayout guide = Ui.col(activity);
+        Ui.pad(guide, 18);
+        addQwenGuideStep(activity, guide, "1. 首次准备电脑",
+            "本说明适用于 Windows 和 WSL 2 的 Ubuntu 24.04。已能双击启动 Qwen3-ASR 的电脑可以从第 2 步开始。"
+            + "首次使用时，在管理员 PowerShell 执行下面的命令。按提示重启后，打开 Ubuntu 并设置用户名和密码。");
+        addQwenGuideCode(activity, guide, "wsl --install -d Ubuntu-24.04", "复制 WSL 安装命令");
+        addQwenGuideStep(activity, guide, "在 Ubuntu 终端安装依赖",
+            "下面的虚拟环境路径与启动文件一致。依赖下载读超时时，可加入 --timeout 120 --retries 10 后重试。");
+        addQwenGuideCode(activity, guide, """
+            sudo apt update
+            sudo apt install -y python3-venv curl
+            python3 -m venv ~/.qwen3-asr
+            source ~/.qwen3-asr/bin/activate
+            python -m pip install -U pip
+            python -m pip install -U qwen-asr fastapi uvicorn python-multipart soundfile
+            """, "复制 Ubuntu 安装命令");
+        addQwenGuideStep(activity, guide, "2. 制作双击启动文件",
+            "点下方按钮复制完整代码，传到电脑，在记事本中粘贴。另存为 Start-Qwen3-ASR.cmd，保存类型选「所有文件」，然后双击。"
+            + "项目最外层也提供同一个文件。脚本会在 WSL 中用 CPU 运行 0.6B，首次从 Qwen 官方 ModelScope 下载权重。"
+            + "复制与手机同一网络对应的 Phone URL 和 API Key。看到 Qwen3-ASR is ready for transcription 后即可转写，请保持服务运行。"
+            + "如果显示 already running，说明已有服务进程。");
+        guide.addView(Ui.button(activity, "查看或复制完整启动代码", false, () -> showQwenLauncher(activity)));
+        Ui.gap(guide, 12);
+        addQwenGuideStep(activity, guide, "3. 让手机访问电脑的 8000 端口",
+            "让手机和电脑连同一个 Wi-Fi。若这是你信任的网络，按 Win + I → 网络和 Internet → Wi-Fi → 当前连接的网络 → 网络配置文件类型 → 专用网络。"
+            + "也可在管理员 PowerShell 中执行下面两行。若无线网卡叫 Wi-Fi，把示例中的 WLAN 改成 Wi-Fi。");
+        addQwenGuideCode(activity, guide, """
+            Get-NetConnectionProfile
+            Set-NetConnectionProfile -InterfaceAlias "WLAN" -NetworkCategory Private
+            """, "复制专用网络命令");
+        addQwenGuideStep(activity, guide, "WSL 2 默认 NAT 的端口转发",
+            "在管理员 PowerShell 中，用 ipconfig 查 Windows 无线网卡 IPv4，用下方 hostname 命令查 WSL IPv4。"
+            + "把示例的 192.168.51.5 换成 Windows Wi-Fi 地址，把 172.24.161.103 换成 WSL 地址。"
+            + "转发已存在且地址正确时可跳过 add。若同一监听地址已有转发但 WSL 地址变了，可将 add 改为 set 更新。"
+            + "已有 Qwen3-ASR 局域网防火墙规则时可跳过 New-NetFirewallRule。");
+        addQwenGuideCode(activity, guide, """
+            ipconfig
+            wsl.exe -d Ubuntu-24.04 -- hostname -I
+            netsh interface portproxy show v4tov4
+            netsh interface portproxy add v4tov4 listenaddress=192.168.51.5 listenport=8000 connectaddress=172.24.161.103 connectport=8000
+            New-NetFirewallRule -DisplayName "Qwen3-ASR LAN" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8000 -Profile Private -RemoteAddress LocalSubnet
+            """, "复制端口转发命令");
+        addQwenGuideStep(activity, guide, "4. 手机验证并转写",
+            "在启动窗口的 Phone URL 后加上 /models，然后用手机浏览器打开。"
+            + "手机上的 127.0.0.1 和 localhost 都指向手机自己。浏览器返回 401 或 Invalid API key 表示手机已经连到服务。"
+            + "回到课拾，选 Qwen3-ASR 0.6B，填启动窗口里完整的 Phone URL 和 API Key，点「测试连接」并保存。"
+            + "再用一段短录音点击「联网转写」。");
+        addQwenGuideStep(activity, guide, "连接失败时怎么查",
+            "浏览器超时或拒绝连接时，先检查电脑服务是否仍在运行，再确认 Wi-Fi 地址、专用网络与 8000 转发。"
+            + "课拾提示密钥错误时，重新填写启动窗口里的 API Key。提示模型准备中时，等电脑窗口显示模型就绪。"
+            + "电脑切换 Wi-Fi 或 WSL 重启后，重新核对两个 IPv4 地址。");
+        new AiDialogs(activity, "联网转写").setTitle("Qwen3-ASR 使用说明")
+            .setView(Ui.scroll(activity, guide)).setPositiveButton("返回配置", null).show();
+    }
+
+    private static void showQwenLauncher(MainActivity activity) {
+        String code;
+        try (var input = activity.getAssets().open("help/Start-Qwen3-ASR.cmd")) {
+            var output = new java.io.ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            for (int count; (count = input.read(buffer)) != -1;) output.write(buffer, 0, count);
+            code = new String(output.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.io.IOException error) {
+            activity.toast("无法读取启动代码");
+            return;
+        }
+        LinearLayout content = Ui.col(activity);
+        Ui.pad(content, 18);
+        content.addView(qwenGuideCodeView(activity, code));
+        new AiDialogs(activity, "联网转写").setTitle("Start-Qwen3-ASR.cmd")
+            .setView(Ui.scroll(activity, content)).setNegativeButton("返回说明", null)
+            .setPositiveButton("复制代码", (dialog, which) -> copyQwenGuideCode(activity, code)).show();
+    }
+
+    private static TextView qwenGuideCodeView(MainActivity activity, String code) {
+        TextView terminal = Ui.text(activity, code, 13, Ui.INK, false);
+        terminal.setTypeface(android.graphics.Typeface.MONOSPACE);
+        terminal.setTextIsSelectable(true);
+        terminal.setBackground(Ui.shape(Ui.tint(), Ui.dp(activity, 8)));
+        Ui.pad(terminal, 10);
+        return terminal;
+    }
+
+    private static void addQwenGuideCode(MainActivity activity, LinearLayout guide, String code, String action) {
+        guide.addView(qwenGuideCodeView(activity, code));
+        Ui.gap(guide, 6);
+        guide.addView(Ui.button(activity, action, false, () -> copyQwenGuideCode(activity, code)));
+        Ui.gap(guide, 12);
+    }
+
+    private static void copyQwenGuideCode(MainActivity activity, String code) {
+        ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
+        if (clipboard == null) return;
+        clipboard.setPrimaryClip(ClipData.newPlainText("Qwen3-ASR", code));
+        activity.toast("已复制");
+    }
+
+    private static void addQwenGuideStep(MainActivity activity, LinearLayout guide, String title, String detail) {
+        guide.addView(Ui.text(activity, title, 15, Ui.INK, true));
+        Ui.gap(guide, 4);
+        guide.addView(Ui.label(activity, detail));
+        Ui.gap(guide, 12);
     }
 
     private static void renderData(MainActivity a, LinearLayout body) {
@@ -197,6 +396,7 @@ final class SettingsPage {
 
     private static String speechPackLabel(MainActivity activity, OfflineSpeech.Pack pack) {
         if (OfflineSpeech.isModelReady(activity, pack)) return pack.label + "包 · 已安装";
+        if (OfflineSpeech.isBundled(activity, pack)) return pack.label + "包 · 内置";
         int status = SpeechModelDownload.status(activity, pack);
         String label = SpeechModelDownload.isDownloading(status) ? "下载中"
             : status == android.app.DownloadManager.STATUS_SUCCESSFUL ? "可安装" : "下载";
@@ -499,7 +699,7 @@ final class SettingsPage {
                 fetch.setEnabled(false);
                 fetch.setAlpha(.65f);
                 fetch.setText("正在获取模型…");
-                TokenDanceClient.fetchModels(endpoint, key, new TokenDanceClient.ModelsCallback() {
+                TokenDanceClient.fetchModels(a, endpoint, key, new TokenDanceClient.ModelsCallback() {
                     private boolean restoreButton() {
                         if (a.isFinishing() || a.isDestroyed() || !dialog.isShowing()) return false;
                         fetch.setEnabled(true);

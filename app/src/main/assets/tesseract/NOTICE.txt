@@ -1,0 +1,13 @@
+Tesseract4Android 4.9.0
+Copyright 2019 Adaptech s.r.o., Robert Pösel
+https://github.com/adaptech-cz/Tesseract4Android/tree/4.9.0
+
+Tesseract OCR and the bundled chi_sim model from tessdata_fast 4.1.0
+https://github.com/tesseract-ocr/tesseract
+https://github.com/tesseract-ocr/tessdata_fast/tree/4.1.0
+
+Licensed under the Apache License, Version 2.0. See LICENSE.txt.
+The Android library also includes Leptonica, libjpeg and libpng.
+https://github.com/DanBloomberg/leptonica
+https://www.ijg.org/
+http://www.libpng.org/pub/png/libpng.html

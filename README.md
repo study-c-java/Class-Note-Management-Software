@@ -79,18 +79,42 @@ app/src/main/
 
 ## 离线录音处理
 
-在课拾的设置中打开「离线语音处理模型」，导入模型 ZIP。回到录音详情，选择「离线语音处理」。转写保存到原录音的转写文档，人声和说话人时间轴保存为同课程的文档。增强和分离结果保存为新的录音。
+### 内置 Fun-ASR-Nano 版
 
-ZIP 可分批导入，包含以下文件即可启用对应操作。
+在 Windows 运行 `pwsh -File scripts/Prepare-FunAsrModel.ps1` 准备 INT8 权重，再运行 `.\gradlew.bat -PbundleFunAsr :app:assembleCompact`。已有上游模型压缩包时，可给脚本传入 `-Archive`。模型文件齐全时，APK 会内置约 1 GB 的 Fun-ASR-Nano-2512 权重和词表，适用于 64 位安卓。首次从录音详情转写时会在本机准备权重，所需空间约 1 GB。识别在本机完成。
 
-| 操作 | 文件 |
+模型来自 [QwenAudio Fun-ASR](https://github.com/QwenAudio/Fun-ASR)，Android 推理使用 [sherpa-onnx 的 INT8 转换版](https://k2-fsa.github.io/sherpa/onnx/funasr-nano/pretrained.html)。
+
+默认 APK 内置 Silero VAD 和 GTCRN。首次使用中文离线转写时，在「设置 → 录音转写 → 中文包」下载，或导入 `dist/vosk-model-small-cn-0.22.zip`。覆盖升级时，已安装的语音包可继续使用。需要在 APK 中内置中文包时，用 `-PbundleChineseSpeech` 构建。可在「设置 → 离线语音处理模型」导入更多模型。增强和分离结果保存为新的录音，可以从录音详情切换回原声，再对增强录音重新识别。
+
+| 扩展能力 | 模型包 |
 | --- | --- |
-| 中英文转写 | `model.int8.onnx`（SenseVoice）、`tokens.txt`、`silero_vad.onnx` |
-| 人声检测 | `silero_vad.onnx` |
-| 说话人时间轴 | `silero_vad.onnx`、`3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx` |
-| 语音增强、人声与背景声分离 | `gtcrn_simple.onnx`（带 sherpa-onnx 元数据的版本） |
+| Vosk 英语转写 | 设置中的英语语音包 |
+| SenseVoice 多语言识别 | `model.int8.onnx` 和 `tokens.txt` |
+| 说话人编号 | `3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx` |
 
-在 Windows 上运行 `pwsh -File scripts/Prepare-SherpaModels.ps1` 可从上游模型发布页准备完整 ZIP，输出在 `dist`。安装模型后，这些操作在手机本地运行。说话人按声音特征编号，每个检测到的人声段分配一个编号。重叠发言和快速交替可能被合并。分离输出包含增强后的人声音轨和背景残差音轨，背景残差中可能仍有人声。
+在 Windows 上运行 `pwsh -File scripts/Prepare-SherpaModels.ps1` 可准备扩展 ZIP，输出在 `dist`。说话人按声音特征编号，重叠发言和快速交替可能被合并。分离后的背景残差中可能仍有人声。
+
+在录音前选择普通、远距离或高噪声模式。普通模式优先用 MIC，远距离模式在系统声明支持时先试 UNPROCESSED，高噪声模式优先用 VOICE_RECOGNITION。优先保存 16 kHz、单声道、16 位 PCM WAV，约 1.92 MB/分钟。PCM 初始化失败时使用 AAC。录音中按近期音量和削波显示提示，录音详情同时保留整段 RMS、峰值、削波比例和按音量估算的有声占比。
+
+录音详情的「识别方案对照」可用同一中文模型查看 A 原声加人声检测、B 原声直接识别、C 动态增益、D GTCRN 加动态增益、E GTCRN 加动态增益和人声检测。Silero 初始阈值 0.30，最短约 128 毫秒，保留语音前后缓冲。没有检出人声时保留完整波形用于识别。Vosk 的最终结果及词级时间戳保留在对应文档。普通模式先试原声，远距离模式先试动态增益，高噪声模式先试 GTCRN 加增益。遇到低覆盖或低可信结果时会重试。带时间戳的原始识别内容与 AI 总结内容分别保留。
+
+### 合成样本对照
+
+Android 模拟器断网测试使用 Windows 普通话合成的 8 位随机数字和 24 字中文句子。每段测试原始音量、13% 音量、13% 音量加噪声三个条件。表中记录字符错误数，分母为参考字符数。标点和空格不参加计分。
+
+| 样本 | A | B | C | D | E |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 数字原声 | 3/8 | 3/8 | 2/8 | 2/8 | 2/8 |
+| 数字弱音量 | 2/8 | 2/8 | 2/8 | 2/8 | 2/8 |
+| 数字弱音量加噪 | 2/8 | 2/8 | 2/8 | 2/8 | 2/8 |
+| 句子原声 | 0/24 | 0/24 | 0/24 | 0/24 | 0/24 |
+| 句子弱音量 | 0/24 | 0/24 | 0/24 | 0/24 | 0/24 |
+| 句子弱音量加噪 | 2/24 | 2/24 | 1/24 | 0/24 | 0/24 |
+
+30 次对照中，单次处理约 1.9 至 4.1 秒，进程 PSS 约 122 至 145 MiB。噪声句子的 C 方案漏 1 字，其余错误均为替换。D 与 E 在这批样本上错误率相同，故高噪声默认试 D。真实手机距离、房间混响、硬件 AGC 的效果、不同模型的识别率和电量消耗尚未测量。
 
 构建使用 [sherpa-onnx 2.0.3](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.3) 的 Android AAR，放在 `dist/sherpa/sherpa-onnx-2.0.3.aar`。
+
+内置权重来自 [Vosk 模型发布页](https://alphacephei.com/vosk/models)、[sherpa-onnx VAD 模型发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) 和 [GTCRN 模型发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speech-enhancement-models)。
 

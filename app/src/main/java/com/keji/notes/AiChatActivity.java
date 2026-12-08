@@ -458,7 +458,7 @@ public class AiChatActivity extends Activity {
 
     private void fetchAlternatives() {
         Dialog progress = AiDialogs.loading(this, "正在获取在线模型", "", false);
-        TokenDanceClient.fetchModels(TokenDanceClient.getEndpoint(this), TokenDanceClient.getApiKey(this),
+        TokenDanceClient.fetchModels(this, TokenDanceClient.getEndpoint(this), TokenDanceClient.getApiKey(this),
             new TokenDanceClient.ModelsCallback() {
                 @Override public void onModels(List<String> models) {
                     if (isFinishing() || isDestroyed()) return;

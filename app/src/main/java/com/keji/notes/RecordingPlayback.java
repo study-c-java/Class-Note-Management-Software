@@ -20,6 +20,7 @@ final class RecordingPlayback {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable tick = this::updatePosition;
     private MediaPlayer player;
+    private BackgroundWork.Task backgroundPlayback;
     private String path = "";
     private boolean playWhenReady;
     private boolean playing;
@@ -120,6 +121,7 @@ final class RecordingPlayback {
             media.setOnCompletionListener(completed -> {
                 if (player != completed) return;
                 playing = false;
+                endBackgroundPlayback();
                 position = duration;
                 handler.removeCallbacks(tick);
                 redraw();
@@ -149,6 +151,7 @@ final class RecordingPlayback {
     private void resumeMedia() {
         playWhenReady = false;
         try {
+            if (backgroundPlayback == null) backgroundPlayback = BackgroundWork.playback(activity);
             player.start();
             playing = true;
             updatePosition();
@@ -162,6 +165,7 @@ final class RecordingPlayback {
         try {
             player.pause();
             playing = false;
+            endBackgroundPlayback();
             updatePosition();
         } catch (RuntimeException error) {
             failed();
@@ -193,6 +197,7 @@ final class RecordingPlayback {
             if (playing && seekTarget < 0 && position >= rangeEnd) {
                 player.pause();
                 playing = false;
+                endBackgroundPlayback();
                 position = rangeEnd;
             }
             redraw();
@@ -278,7 +283,15 @@ final class RecordingPlayback {
         activity.toast("录音无法播放");
     }
 
+    private void endBackgroundPlayback() {
+        if (backgroundPlayback != null) {
+            backgroundPlayback.finish();
+            backgroundPlayback = null;
+        }
+    }
+
     void close() {
+        endBackgroundPlayback();
         handler.removeCallbacks(tick);
         if (player != null) player.release();
         player = null;

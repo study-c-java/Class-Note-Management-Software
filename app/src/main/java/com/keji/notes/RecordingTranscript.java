@@ -10,6 +10,48 @@ final class RecordingTranscript {
     private static final String REVIEW_HEADING = "AI 校订稿\n";
     private static final String ORIGINAL_HEADING = "\n\n本机转写原文\n";
 
+    static String paragraph(String text) {
+        StringBuilder result = new StringBuilder();
+        for (String line : text.split("\\R")) {
+            String part = line.trim();
+            if (part.isEmpty()) continue;
+            if (result.length() > 0) {
+                int last = result.codePointBefore(result.length());
+                int first = part.codePointAt(0);
+                boolean eastAsian = eastAsian(last) || eastAsian(first);
+                if (!punctuation(first)) {
+                    if (eastAsian && !punctuation(last)) result.append('，');
+                    else if (!eastAsian) result.append(' ');
+                }
+            }
+            result.append(part);
+        }
+        return result.toString();
+    }
+
+    private static boolean eastAsian(int codePoint) {
+        return switch (Character.UnicodeScript.of(codePoint)) {
+            case HAN, HIRAGANA, KATAKANA, HANGUL -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean punctuation(int c) {
+        return "，。！？；：、,.!?;:)]】）》”’".indexOf(c) >= 0;
+    }
+
+    static void reflowGenerated(JSONObject source, JSONObject document) {
+        String body = document.optString("content");
+        String baseline = document.optString("transcript_generated", source.optString("transcript"));
+        if (!body.equals(baseline)) return;
+        String paragraph = paragraph(body);
+        if (body.equals(paragraph)) return;
+        if (!document.has("transcript_raw")) DataStore.put(document, "transcript_raw", body);
+        DataStore.put(document, "content", paragraph);
+        DataStore.put(document, "transcript_generated", paragraph);
+        DataStore.put(source, "transcript", paragraph);
+    }
+
     static void migrateDocument(JSONObject document) {
         String title = document.optString("title");
         if (!"文档".equals(document.optString("type")) || !title.endsWith(LEGACY_SUFFIX)) return;
@@ -26,12 +68,16 @@ final class RecordingTranscript {
     }
 
     static JSONObject save(DataStore store, JSONObject source, String candidate, int quality) {
+        String raw = candidate;
+        candidate = paragraph(candidate);
         JSONObject document = store.material(source.optString("transcript_doc"));
         String body = document == null ? "" : document.optString("content");
         String baseline = document == null ? "" : document.optString("transcript_generated", source.optString("transcript"));
+        String previousRaw = document == null ? "" : document.optString("transcript_raw", body);
+        if (!paragraph(previousRaw).equals(body)) previousRaw = body;
         int previousQuality = document == null ? 0 : document.optInt("transcript_quality", LOCAL);
         boolean recoveredDigits = previousQuality < CLOUD && !body.equals(candidate) && candidate.matches("[0-9]+")
-            && candidate.equals(OfflineSpeech.chooseDigitTranscript(body, candidate));
+            && candidate.equals(OfflineSpeech.chooseDigitTranscript(previousRaw, candidate));
         int previousLength = contentLength(body);
         int candidateLength = contentLength(candidate);
         // Copyediting a tiny fragment gives no evidence that the missing speech was heard.
@@ -49,6 +95,7 @@ final class RecordingTranscript {
             DataStore.put(document, "content", candidate);
         }
         DataStore.put(document, "transcript_generated", candidate);
+        DataStore.put(document, "transcript_raw", raw);
         DataStore.put(document, "transcript_quality", String.valueOf(quality));
         DataStore.put(source, "transcript_doc", document.optString("id"));
         DataStore.put(source, "transcript", candidate);
@@ -58,6 +105,20 @@ final class RecordingTranscript {
 
     static int contentLength(String text) {
         return text.replace("[听不清]", "").replaceAll("[^\\p{L}\\p{N}]", "").length();
+    }
+
+    static boolean fragmented(String text) {
+        int lines = 0, tinyLines = 0, shortLines = 0, characters = 0;
+        for (String line : text.split("\\R")) {
+            int length = contentLength(line);
+            if (length == 0) continue;
+            lines++;
+            characters += length;
+            if (length <= 3) tinyLines++;
+            if (length <= 6) shortLines++;
+        }
+        if (lines >= 3 && tinyLines * 4 >= lines * 3) return true;
+        return lines >= 8 && shortLines * 2 >= lines && characters <= lines * 9;
     }
 
     static int uncertainty(String text) {

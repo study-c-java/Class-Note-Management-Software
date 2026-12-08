@@ -4,3 +4,4 @@ local.properties
 **/build/
 *.iml
 .local-avd/
+/离线语音包/Fun-ASR-Nano-INT8.zip

@@ -33,14 +33,16 @@ final class TokenDanceSpeech {
     }
 
     static String transcribe(String key, byte[] wav) throws Exception {
+        WorkCancellation.checkpoint();
         String taskId = UUID.randomUUID().toString();
         Session session = new Session(taskId);
         Request request = new Request.Builder().url(SOCKET).header("Authorization", "Bearer " + key).build();
         WebSocket socket = CLIENT.newWebSocket(request, session);
-        try {
+        try (var registration = WorkCancellation.trackNetwork(socket::cancel)) {
             if (!session.started.await(25, TimeUnit.SECONDS)) throw new IOException("等待 Qwen 语音模型启动超时");
             session.checkFailure();
             for (int start = 0; start < wav.length; start += FRAME_BYTES) {
+                WorkCancellation.checkpoint();
                 session.checkFailure();
                 int count = Math.min(FRAME_BYTES, wav.length - start);
                 if (!socket.send(ByteString.of(wav, start, count))) throw new IOException("录音发送中断");

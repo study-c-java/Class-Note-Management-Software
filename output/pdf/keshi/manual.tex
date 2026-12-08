@@ -1,0 +1,88 @@
+\input{layout.tex}
+\hypersetup{pdftitle={课拾用户说明书}}
+\begin{document}
+\begin{center}
+\vspace*{0mm}
+{\zihao{1}\bfseries 课拾用户说明书\par}
+\vspace{4mm}
+{\zihao{4} Android 课堂笔记智能管理工具\par}
+\end{center}
+\vspace{3mm}
+
+课拾可以保存课堂照片、录音和已有文件，并将识别出的文字整理成课程笔记。第一次使用时，可以从首页拍一张课件照片，保存后提取文字，再把提取的内容加入复习。
+
+\section{安装与采集资料}
+\begin{enumerate}
+\item 在 Android 8.0 或更新版本的手机上打开 \texttt{课拾.apk}，按系统提示完成安装。首次打开后，可以用示例课程熟悉课表与资料页。
+\item 首页点“拍照”，允许相机权限后拍下投影、板书或讲义。点“录音”，允许麦克风权限，选择录音模式后开始录音。点“导入”，从系统文件选择器添加已有资料。
+\item 在“保存到课程”窗口点一门课程。也可以选“未分类”，以后打开资料详情，点“关联到课程”补选。需要添加课程时，在该窗口点“新建课程”。
+\end{enumerate}
+\pair{home}{首页的采集入口}{coursepicker}{选择资料要保存到的课程}{首次采集与保存}{fig:start}{118mm}
+
+\clearpage
+\section{建立课程与调整课表}
+\begin{enumerate}
+\item 在底部点“课程”，使用新增入口创建课程，在课程详情填写课程名、教室、任课老师。选择星期、起止节次和教学周范围，保存后回到课表。
+\item 学校的上下课时间与默认作息有差异时，从课程页进入“作息时间与排版设置”。可以载入常用模板，也可以按 \texttt{HH:mm-HH:mm} 输入，每行对应一节课。选择每周显示列数、每节课高度，点“保存全部时间”。
+\item 需要调整单门课时，从课表打开课程详情，修改后保存。要找课堂笔记、照片或录音时，也可以从对应的课程详情进入。
+\end{enumerate}
+\pair{editcourse}{课程时间与教室设置}{layout}{全周作息与课表排版}{课程与作息设置}{fig:schedule}{160mm}
+
+\clearpage
+\section{从照片提取文字}
+\begin{enumerate}
+\item 从首页最近记录或对应课程打开照片。点“提取文字”识别整张图片。只想识别投影正文时，点“框选提取文字”，拖动选择框圈住所需内容，再确认识别。也可以选“Tesseract 提取文字”。
+\item 打开生成的提取文档，对照原图核对数字、公式和专有名词。点“编辑全文”修正文字，点“追加”补上课堂说明。
+\item 希望把照片整理成摘要时，回到图片详情，点“AI 生成总结”。总结文档中可以查看总结和图片识别原文。AI 服务首次使用时，按第~\ref{sec:ai} 节完成配置。
+\end{enumerate}
+\pair{image}{从原图进入识别或总结}{ocr}{对照原图检查提取文字}{照片资料的识别与核对}{fig:photo}{154mm}
+
+\clearpage
+\section{录音播放、增强与转写}
+\subsection{在手机上转写}
+\begin{enumerate}
+\item 首次用离线语音包时，进入“设置 $\rightarrow$ 录音转写”，按录音语言下载中文包或英语包。两种包均安装后，应用可识别录音的主要语言。也可在“离线转写模型”中查看兼容模型选项。
+\item 打开录音详情，点“播放录音”试听，或点“选择播放时段”查听片段。录音偏轻或有背景噪声时，可点“离线语音处理”，生成增强录音后再试听。需要比较处理方案时，使用“识别方案对照”。
+\item 点“转为文字”，完成后打开转写文档。点“查看原录音”可返回音频。已配置 AI 服务时，可按需使用“AI 补充校对”或“AI 总结”；使用校对功能时，转写文字将发给配置的 AI 服务。
+\end{enumerate}
+\pair{speech}{离线包和联网转写设置}{recording}{播放、增强及转写入口}{录音转写设置与操作入口}{fig:asr-start}{139mm}
+
+\clearpage
+\subsection{连接电脑上的 Qwen3-ASR}
+准备一台 Windows 电脑，让手机和电脑连接同一局域网。已经能启动 Qwen3-ASR 的电脑从下列第 3 步开始。
+\begin{enumerate}
+\item 在管理员 PowerShell 中执行 \verb|wsl --install -d Ubuntu-24.04|。按系统提示重启后打开 Ubuntu，设置 Ubuntu 用户名和密码。
+\item 在 Ubuntu 终端逐行执行以下命令安装依赖。最后一条命令使用反斜杠续行，可以整段复制。
+\begin{verbatim}
+sudo apt update
+sudo apt install -y python3-venv curl
+python3 -m venv ~/.qwen3-asr
+source ~/.qwen3-asr/bin/activate
+python -m pip install -U pip
+python -m pip install -U qwen-asr fastapi uvicorn \
+    python-multipart soundfile
+\end{verbatim}
+\item 在 Windows 双击 \texttt{Start-Qwen3-ASR.cmd}。可从项目文件取得脚本，也可在手机 Qwen3-ASR 配置窗口点“?”，从说明中复制启动代码，用电脑记事本另存为同名文件（保存类型选“所有文件”）。首次启动需要下载模型。等待服务就绪，将窗口显示的 \texttt{Phone URL}（含 \texttt{:8000/v1}）和 API Key 记下，转写时保持窗口开启。
+\item 在手机进入“设置 $\rightarrow$ 录音转写”，打开“允许联网转写”，点“选择转写模型”，选择 Qwen3-ASR，然后填写电脑显示的手机访问地址与 API Key。点“测试连接”，成功后点“保存服务”。
+\item 回到录音详情，点“联网转写”，确认发送录音并等待转写文档。测试连接失败时，先核对手机和电脑是否在同一局域网、地址是否使用 \texttt{Phone URL}、服务窗口是否已经就绪。WSL 2 使用默认 NAT 时，按配置窗口右上角“?”里的说明设置 TCP 8000 端口转发。切换 Wi-Fi 或重启 WSL 后，重新核对电脑和 WSL 的 IPv4 地址。
+\end{enumerate}
+\qwenfig
+
+\clearpage
+\section{设置 AI 服务并使用问答}\label{sec:ai}
+在“设置 $\rightarrow$ AI 服务”中选择或添加服务，按页面填写服务地址、API Key 和模型，测试通过后保存。问答、图片总结和文字校对会把相应输入发给已配置的 AI 服务。首页点“AI 问答”，输入问题并发送。需要结合已有资料时，先点“选课程笔记作参考”，选中对应笔记后再提问；点“记录”可打开已有对话。
+\pair{aiconfig}{AI 模型配置界面}{chat}{问答与课程笔记引用入口}{AI 服务配置与问答}{fig:user-ai}{142mm}
+
+\clearpage
+\section{复习、导出与换机}
+\subsection{按笔记生成复习内容}
+\begin{enumerate}
+\item 点底部“复习”，选择一份已有笔记，或将要复习的文字粘贴到输入区。
+\item 选择“AI 生成”或“离线生成”。已有结果时，可点“更换复习素材”重新选择笔记。
+\item 勾选已完成的知识项，点“查看题目”逐题练习。需要留存时，点“导出本次复习内容”。
+\end{enumerate}
+\subsection{导出文件和备份资料}
+在文档页点“导出文档”，选择 TXT 或 PDF，并选定保存位置。整机迁移时，进入“设置 $\rightarrow$ 导出与数据”，导出备份文件并保存在应用之外。新手机安装课拾后，在同一页选择备份文件恢复。迁移完成后，按需重新连接 AI 服务并下载离线语音包。
+\pair{reviewhome}{选择素材与生成方式}{review}{勾选清单并查看自测题}{准备和完成一次课后复习}{fig:user-review}{135mm}
+
+\end{document}

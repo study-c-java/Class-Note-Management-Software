@@ -68,6 +68,7 @@ final class MediaNoteInputs {
             boolean inputEnded = false;
             long lastOutput = android.os.SystemClock.elapsedRealtime();
             while (true) {
+                WorkCancellation.checkpoint();
                 if (!inputEnded) {
                     int inputIndex = decoder.dequeueInputBuffer(10000);
                     if (inputIndex >= 0) {

@@ -60,7 +60,7 @@ final class AiDialogs extends AlertDialog.Builder {
         return header(activity, title, "TokenDance");
     }
 
-    private static LinearLayout header(Activity activity, String title, String label) {
+    static LinearLayout header(Activity activity, String title, String label) {
         LinearLayout header = Ui.col(activity);
         header.setPadding(Ui.dp(activity, 22), Ui.dp(activity, 20), Ui.dp(activity, 22), Ui.dp(activity, 12));
         header.addView(Ui.text(activity, label, 12, Ui.accent, true));
@@ -94,6 +94,17 @@ final class AiDialogs extends AlertDialog.Builder {
     }
 
     static Dialog loading(Activity activity, String title, String detail, boolean cancelable) {
+        return loading(activity, title, detail, cancelable, null);
+    }
+
+    static Dialog loading(Activity activity, String title, String detail, WorkCancellation cancellation, Runnable onCancel) {
+        return loading(activity, title, detail, true, () -> {
+            cancellation.cancel();
+            onCancel.run();
+        });
+    }
+
+    private static Dialog loading(Activity activity, String title, String detail, boolean cancelable, Runnable onCancel) {
         Dialog dialog = new Dialog(activity);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout body = Ui.card(activity);
@@ -111,6 +122,15 @@ final class AiDialogs extends AlertDialog.Builder {
         copy.addView(detailLabel);
         row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
         body.addView(row);
+        if (onCancel != null) {
+            Ui.gap(body, 12);
+            body.addView(Ui.button(activity, "取消", false, () -> {
+                onCancel.run();
+                dialog.dismiss();
+            }));
+            dialog.setOnCancelListener(ignored -> onCancel.run());
+            dialog.setCanceledOnTouchOutside(false);
+        }
         dialog.setContentView(body);
         dialog.setCancelable(cancelable);
         dialog.show();
